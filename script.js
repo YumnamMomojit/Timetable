@@ -1,0 +1,2261 @@
+import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
+import { getAuth, signInAnonymously, onAuthStateChanged } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
+import { getFirestore, doc, setDoc, onSnapshot } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+
+// --- STATE & CONFIGURATION ---
+let DB = { departments: [], programs: [], faculty: [], courses: [], schedule: {}, workloadLimit: 20 };
+let selectedCourse = null;
+let selectedGroup = { department: null, program: null, semester: null };
+let selectedFaculty = { name: null };
+let facultyScheduleMap = {}; // Performance enhancement for clash detection
+let isUserInteracting = false; // Flag to prevent race conditions on re-render
+
+let db, auth;
+let unsubscribe;
+let currentAppId;
+
+const days = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
+const periods = [
+    { number: 1, time: '09:30-10:20' }, { number: 2, time: '10:20-11:10' },
+    { number: 3, time: '11:10-12:00' }, { number: 4, time: '12:00-12:50' },
+    { number: 5, time: '12:50-01:40' }, { number: 6, time: '01:40-02:30' },
+    { number: 7, time: '02:30-03:20' }, { number: 8, time: '03:20-04:10' }
+];
+const colorPalette = ['#22d3ee', '#a3e635', '#f87171', '#fb923c', '#a78bfa', '#f472b6', '#34d399', '#fbbf24'];
+const courseColors = {};
+const ACCENT_COLOR_HEX = "E09511";
+
+const LUNCH_PERIODS = {
+    default: 5,
+    1: 4,
+};
+
+const FIXED_BLOCKS = [
+    { semester: 1, day: 'Wednesday', periods: [5, 6, 7, 8], label: 'Skill Drill' }
+];
+
+const dom = {
+    loader: document.getElementById('loader'),
+    hoverTooltip: document.getElementById('hover-tooltip'),
+    departmentSelect: document.getElementById('department-select'),
+    programSelect: document.getElementById('program-select'),
+    parentProgramDisplay: document.getElementById('parent-program-display'),
+    semesterButtons: document.getElementById('semester-buttons'),
+    courseList: document.getElementById('course-list'),
+    timetableGrid: document.getElementById('timetable-grid'),
+    facultySelect: document.getElementById('faculty-select'),
+    facultyTimetableGrid: document.getElementById('faculty-timetable-grid'),
+    facultyWorkload: document.getElementById('faculty-workload'),
+    initialEmptyState: document.getElementById('initial-empty-state'),
+    groupViewContent: document.getElementById('group-view-content'),
+    manage: {
+        individualEditView: document.getElementById('individual-edit-view'),
+        programList: document.getElementById('program-management-list'),
+        addProgramBtn: document.getElementById('add-program-btn'),
+        programSearch: document.getElementById('program-search-input'),
+        facultyList: document.getElementById('faculty-management-list'),
+        addFacultyBtn: document.getElementById('add-faculty-btn'),
+        facultySearch: document.getElementById('faculty-search-input'),
+        courseList: document.getElementById('course-management-list'),
+        addCourseBtn: document.getElementById('add-course-btn'),
+        courseSearch: document.getElementById('course-search-input'),
+        workloadLimitInput: document.getElementById('workload-limit-input'),
+
+        bulkEditView: document.getElementById('bulk-edit-view'),
+        modeIndividualBtn: document.getElementById('mode-individual-btn'),
+        modeBulkBtn: document.getElementById('mode-bulk-btn'),
+
+        bulkDepartmentsTextarea: document.getElementById('bulk-departments-textarea'),
+        bulkProgramsList: document.getElementById('bulk-programs-list'),
+        bulkAddProgramBtn: document.getElementById('bulk-add-program-btn'),
+        bulkFacultyList: document.getElementById('bulk-faculty-list'),
+        bulkAddFacultyBtn: document.getElementById('bulk-add-faculty-btn'),
+        bulkCoursesList: document.getElementById('bulk-courses-list'),
+        bulkAddCourseBtn: document.getElementById('bulk-add-course-btn'),
+        saveBulkDataBtn: document.getElementById('save-bulk-data-btn'),
+    }
+};
+
+// --- UTILITY ---
+function getCourseUniqueId(course) {
+    if (!course || !course.courseName || !course.programName || !course.semester || !course.courseType) return null;
+    return `${course.courseName}_${course.programName}_${course.semester}_${course.courseType}`;
+}
+
+function getUniqueDepartments() {
+    const depts = new Set([...DB.programs.map(p => p.departmentName), ...DB.faculty.map(f => f.departmentName)]);
+    return [...depts].filter(Boolean).sort();
+}
+
+function debounce(func, delay = 300) {
+    let timeout;
+    return (...args) => {
+        clearTimeout(timeout);
+        timeout = setTimeout(() => {
+            func.apply(this, args);
+        }, delay);
+    };
+}
+
+// --- INITIALIZATION ---
+window.onload = () => {
+    initEventListeners();
+    initFirebase();
+    document.getElementById('current-year').textContent = new Date().getFullYear();
+};
+
+async function initFirebase() {
+    const firebaseConfig = {
+        apiKey: "YOUR_API_KEY",
+        authDomain: "YOUR_AUTH_DOMAIN",
+        projectId: "YOUR_PROJECT_ID",
+        storageBucket: "YOUR_STORAGE_BUCKET",
+        messagingSenderId: "YOUR_MESSAGING_SENDER_ID",
+        appId: "YOUR_APP_ID",
+        measurementId: "YOUR_MEASUREMENT_ID"
+    };
+
+    const urlParams = new URLSearchParams(window.location.search);
+    let appId = urlParams.get('appId');
+
+    if (!appId) {
+        appId = crypto.randomUUID();
+        window.location.href = `${window.location.pathname}?appId=${appId}`;
+        return;
+    }
+    currentAppId = appId;
+    document.getElementById('user-id-display').textContent = currentAppId;
+
+    const app = initializeApp(firebaseConfig);
+    db = getFirestore(app);
+    auth = getAuth(app);
+
+    try {
+        await signInAnonymously(auth);
+        console.log("Signed in anonymously.");
+        listenForDataChanges(currentAppId);
+    } catch (error) {
+        console.error("Firebase anonymous sign-in failed:", error);
+        Swal.fire('Authentication Error', 'Could not connect to the collaboration service.', 'error');
+    }
+}
+
+function listenForDataChanges(appId) {
+    const dbRef = doc(db, "artifacts", appId, "public", "data");
+    if (unsubscribe) unsubscribe();
+
+    unsubscribe = onSnapshot(dbRef, (docSnap) => {
+        const activeSelections = {
+            department: dom.departmentSelect.value,
+            program: dom.programSelect.value,
+            semester: selectedGroup.semester,
+            faculty: dom.facultySelect.value
+        };
+
+        if (docSnap.exists()) {
+            const data = docSnap.data();
+            DB = { ...{ departments: [], programs: [], faculty: [], courses: [], schedule: {}, workloadLimit: 20 }, ...data };
+            if(!DB.departments) DB.departments = [];
+        } else {
+            console.log("No data found for this workspace. Initializing with empty state.");
+            DB = { departments: [], programs: [], faculty: [], courses: [], schedule: {}, workloadLimit: 20 };
+        }
+
+        buildFacultyScheduleMap();
+
+        if (!isUserInteracting) {
+            renderAll(activeSelections);
+        }
+        checkInitialState();
+    }, (error) => {
+        console.error("Error listening to Firestore:", error);
+        Swal.fire('Connection Error', 'Could not listen for real-time updates.', 'error');
+    });
+}
+
+function initEventListeners() {
+    document.getElementById('view-tabs').addEventListener('click', (e) => {
+        const button = e.target.closest('.tab-button');
+        if (button) showView(button.dataset.view);
+    });
+    document.getElementById('import-button').addEventListener('click', handleImport);
+    document.getElementById('download-template-btn').addEventListener('click', downloadSmartTemplate);
+    document.getElementById('download-current-data-btn').addEventListener('click', exportCurrentDataAsExcel);
+    document.getElementById('health-check-btn').addEventListener('click', runHealthCheck);
+    document.getElementById('export-timetable-workbook-btn').addEventListener('click', exportTimetableWorkbook);
+    document.getElementById('export-faculty-workbook-btn').addEventListener('click', exportFacultyWorkbook);
+    document.getElementById('print-btn').addEventListener('click', () => printTimetable('group'));
+    document.getElementById('print-faculty-btn').addEventListener('click', () => printTimetable('faculty'));
+    document.getElementById('export-group-excel-btn').addEventListener('click', () => exportToExcel('group'));
+    document.getElementById('export-faculty-excel-btn').addEventListener('click', () => exportToExcel('faculty'));
+    document.getElementById('clear-schedule-btn').addEventListener('click', handleClearSchedule);
+    document.getElementById('empty-state-import-btn').addEventListener('click', () => showView('manage'));
+
+    document.getElementById('share-btn').addEventListener('click', () => {
+         const shareUrl = window.location.href;
+         Swal.fire({
+               title: 'Share Workspace',
+               html: `Share this URL with your colleagues to collaborate:<br><br><input type="text" value="${shareUrl}" class="swal2-input" readonly>`,
+               confirmButtonText: 'Copy URL'
+         }).then((result) => {
+               if(result.isConfirmed) {
+                   const input = Swal.getPopup().querySelector('input');
+                   input.select();
+                   document.execCommand('copy');
+                   Swal.fire('Copied!', 'Shareable URL copied to clipboard.', 'success');
+               }
+         });
+    });
+
+    const handleUserInteraction = (callback) => {
+        return (...args) => {
+            isUserInteracting = true;
+            callback(...args);
+            setTimeout(() => isUserInteracting = false, 100);
+        }
+    };
+    dom.parentProgramDisplay.addEventListener('click', (e) => {
+        e.preventDefault();
+        const targetLink = e.target.closest('a[data-program-name]');
+        if (!targetLink) return;
+
+        const programNameToSelect = targetLink.dataset.programName;
+        const targetProgram = DB.programs.find(p => p.programName === programNameToSelect);
+
+        if (targetProgram) {
+            isUserInteracting = true;
+            dom.departmentSelect.value = targetProgram.departmentName;
+            handleDepartmentChange();
+            dom.programSelect.value = programNameToSelect;
+            handleProgramChange();
+            setTimeout(() => isUserInteracting = false, 100);
+        }
+    });
+    dom.departmentSelect.addEventListener('change', handleUserInteraction(handleDepartmentChange));
+    dom.programSelect.addEventListener('change', handleUserInteraction(handleProgramChange));
+    dom.facultySelect.addEventListener('change', handleUserInteraction(handleFacultyChange));
+
+    dom.timetableGrid.addEventListener('click', handleGridClick);
+    dom.timetableGrid.addEventListener('mouseover', handleGridHover);
+    dom.timetableGrid.addEventListener('mouseout', handleGridMouseOut);
+    dom.timetableGrid.addEventListener('mousemove', handleGridMouseMove);
+
+    dom.courseList.addEventListener('dragstart', handleDragStart);
+    dom.timetableGrid.addEventListener('dragover', handleDragOver);
+    dom.timetableGrid.addEventListener('dragleave', handleDragLeave);
+    dom.timetableGrid.addEventListener('drop', handleDrop);
+
+    // Manage View Listeners
+    dom.manage.addProgramBtn.addEventListener('click', handleAddProgram);
+    dom.manage.programSearch.addEventListener('input', () => renderManageView());
+    dom.manage.addFacultyBtn.addEventListener('click', handleAddFaculty);
+    dom.manage.facultySearch.addEventListener('input', () => renderManageView());
+    dom.manage.addCourseBtn.addEventListener('click', handleAddCourse);
+    dom.manage.courseSearch.addEventListener('input', () => renderManageView());
+    dom.manage.workloadLimitInput.addEventListener('change', handleWorkloadLimitChange);
+    dom.manage.modeIndividualBtn.addEventListener('click', () => toggleEditMode('individual'));
+    dom.manage.modeBulkBtn.addEventListener('click', () => toggleEditMode('bulk'));
+    dom.manage.saveBulkDataBtn.addEventListener('click', handleSaveBulkData);
+
+    // Bulk Edit Listeners
+    const debouncedUpdate = debounce(updateBulkFormDropdowns, 500);
+    dom.manage.bulkDepartmentsTextarea.addEventListener('input', debouncedUpdate);
+    dom.manage.bulkProgramsList.addEventListener('input', debouncedUpdate);
+    dom.manage.bulkFacultyList.addEventListener('input', debouncedUpdate);
+    dom.manage.bulkAddProgramBtn.addEventListener('click', () => addBulkProgramRow());
+    dom.manage.bulkAddFacultyBtn.addEventListener('click', () => addBulkFacultyRow());
+    dom.manage.bulkAddCourseBtn.addEventListener('click', () => addBulkCourseRow());
+
+    // Help Menu Listener
+    const helpMenuButton = document.getElementById('help-menu-button');
+    const helpMenuDropdown = document.getElementById('help-menu-dropdown');
+    helpMenuButton.addEventListener('click', () => {
+        helpMenuDropdown.classList.toggle('hidden');
+    });
+
+    helpMenuDropdown.addEventListener('click', (e) => {
+        const item = e.target.closest('.help-menu-item');
+        if (item) {
+            e.preventDefault();
+            showView(item.dataset.view);
+            helpMenuDropdown.classList.add('hidden');
+        }
+    });
+
+    document.addEventListener('click', (e) => {
+        if (!helpMenuButton.contains(e.target) && !helpMenuDropdown.contains(e.target)) {
+            helpMenuDropdown.classList.add('hidden');
+        }
+    });
+}
+
+async function saveState() {
+    if (!db || !currentAppId) {
+        console.error("Firestore is not initialized or app ID is missing. Cannot save.");
+        Swal.fire('Save Error', 'Could not save changes to the cloud. Connection not ready.', 'error');
+        return;
+    }
+
+    const dbRef = doc(db, "artifacts", currentAppId, "public", "data");
+    try {
+        DB.departments = getUniqueDepartments().map(d => ({ departmentName: d }));
+        await setDoc(dbRef, DB);
+        console.log("State saved to Firestore.");
+    } catch (error) {
+        console.error("Error saving to Firestore:", error);
+        Swal.fire('Save Error', 'Could not save changes to the cloud.', 'error');
+    }
+}
+
+function checkInitialState() {
+    if (DB.courses.length === 0) {
+        dom.initialEmptyState.classList.remove('hidden');
+        dom.groupViewContent.classList.add('hidden');
+    } else {
+        dom.initialEmptyState.classList.add('hidden');
+        dom.groupViewContent.classList.remove('hidden');
+    }
+}
+
+function showView(viewName) {
+    document.querySelectorAll('#main-content > div').forEach(v => v.classList.add('hidden'));
+    document.querySelectorAll('.tab-button').forEach(b => b.classList.remove('active'));
+
+    const mainViewButton = document.querySelector(`#view-tabs .tab-button[data-view="${viewName}"]`);
+    if (mainViewButton) {
+        mainViewButton.classList.add('active');
+    }
+
+    document.getElementById(`${viewName}-view`).classList.remove('hidden');
+
+    if (viewName === 'group') {
+        checkInitialState();
+        renderGroupView();
+    }
+    else if (viewName === 'faculty') renderFacultyView();
+    else if (viewName === 'manage') renderManageView();
+}
+
+function renderAll(selections = {}) {
+    renderGroupView(selections.department, selections.program, selections.semester);
+    renderFacultyView(selections.faculty);
+    if(document.getElementById('manage-view').offsetParent !== null) {
+        renderManageView();
+    }
+}
+
+function populateHierarchicalProgramSelect(programsInDept, selectedValue) {
+    const selectElement = dom.programSelect;
+    selectElement.innerHTML = '';
+
+    if (!programsInDept || programsInDept.length === 0) return;
+
+    const allPrograms = DB.programs;
+    const programObjectsInDept = allPrograms.filter(p => programsInDept.includes(p.programName));
+
+    const childrenMap = new Map();
+    allPrograms.forEach(p => {
+        if (p.parentPrograms && p.parentPrograms.length > 0) {
+            p.parentPrograms.forEach(parentName => {
+                if (!childrenMap.has(parentName)) childrenMap.set(parentName, []);
+                childrenMap.get(parentName).push(p.programName);
+            });
+        }
+    });
+
+    const topLevelProgramsInDept = programObjectsInDept
+        .filter(p => {
+            const isParent = childrenMap.has(p.programName);
+            const isChild = allPrograms.some(other => (other.parentPrograms || []).includes(p.programName));
+            return isParent || !isChild;
+        })
+        .sort((a, b) => a.programName.localeCompare(b.programName));
+
+    const addedPrograms = new Set();
+
+    const addOption = (program, depth) => {
+        if (depth === 0) {
+            if (addedPrograms.has(program.programName)) return;
+            addedPrograms.add(program.programName);
+        }
+
+        const opt = document.createElement('option');
+        opt.value = program.programName;
+
+        let label = ' '.repeat(depth * 4);
+        if (depth > 0) label += '↳ ';
+        label += program.programName;
+
+        if (childrenMap.has(program.programName)) {
+            opt.style.fontWeight = 'bold';
+            opt.style.color = '#a78bfa';
+            label += ' (Parent)';
+        }
+
+        opt.innerHTML = label.replace(/ /g, '&nbsp;');
+        selectElement.appendChild(opt);
+
+        const childrenNames = (childrenMap.get(program.programName) || []).sort();
+        childrenNames.forEach(childName => {
+            const childProgram = allPrograms.find(p => p.programName === childName);
+            if (childProgram && programsInDept.includes(childName)) {
+                addOption(childProgram, depth + 1);
+            }
+        });
+    };
+
+    topLevelProgramsInDept.forEach(p => addOption(p, 0));
+
+    if (selectedValue && programsInDept.includes(selectedValue)) {
+        selectElement.value = selectedValue;
+    } else if (topLevelProgramsInDept.length > 0) {
+        selectElement.value = topLevelProgramsInDept[0].programName;
+    }
+}
+
+function renderGroupView(initialDept, initialProg, initialSem) {
+    if (DB.programs.length === 0) return;
+
+    const deptToSelect = initialDept || selectedGroup.department || (getUniqueDepartments()[0] || null);
+    populateSelect(dom.departmentSelect, getUniqueDepartments(), false, deptToSelect);
+
+    const programsInDept = DB.programs
+        .filter(p => p.departmentName === dom.departmentSelect.value)
+        .map(p => p.programName);
+
+    const progToSelect = initialProg || selectedGroup.program || (programsInDept[0] || null);
+
+    populateHierarchicalProgramSelect(programsInDept, progToSelect);
+
+    selectedGroup.department = dom.departmentSelect.value;
+    selectedGroup.program = dom.programSelect.value;
+
+    updateSemesterButtons(initialSem || selectedGroup.semester);
+}
+
+function handleDepartmentChange() {
+    selectCourse(null);
+    selectedGroup.department = dom.departmentSelect.value;
+    renderGroupView(selectedGroup.department);
+}
+
+function handleProgramChange() {
+    selectCourse(null);
+    selectedGroup.program = dom.programSelect.value;
+    updateSemesterButtons();
+}
+
+function updateSemesterButtons(initialSem = null) {
+    const program = DB.programs.find(p => p.programName === selectedGroup.program);
+    dom.semesterButtons.innerHTML = '';
+    const parentDisplay = dom.parentProgramDisplay;
+
+
+    if (program && program.parentPrograms && program.parentPrograms.length > 0) {
+        parentDisplay.innerHTML = `
+            <div class="p-2 bg-slate-900/50 rounded-md border border-white/10">
+                <span class="font-semibold text-gray-300">Schedule shared classes via parent:</span>
+                <div class="mt-1 space-y-1">
+                    ${program.parentPrograms.map(p => `
+                        <a href="#" class="block text-cyan-400 hover:underline" data-program-name="${p}">
+                            ↳ ${p}
+                        </a>
+                    `).join('')}
+                </div>
+            </div>
+        `;
+        parentDisplay.classList.remove('hidden');
+    } else {
+        parentDisplay.innerHTML = '';
+        parentDisplay.classList.add('hidden');
+    }
+
+    if (!program) {
+        selectedGroup.semester = null;
+        renderCourseList();
+        renderTimetableGrid();
+        return;
+    }
+
+    const totalSemesters = program.semesters;
+    const allSemesters = Array.from({ length: totalSemesters }, (_, i) => i + 1);
+
+    if (allSemesters.length === 0) {
+        dom.semesterButtons.innerHTML = `<span class="text-xs text-gray-400">No semesters.</span>`;
+        selectedGroup.semester = null;
+        renderCourseList();
+        renderTimetableGrid();
+        return;
+    }
+
+    const semToSelect = initialSem || selectedGroup.semester || '1';
+
+    allSemesters.forEach(sem => {
+        const button = document.createElement('button');
+        button.className = 'semester-button px-4 py-1.5 border border-white/20 rounded-md text-sm transition-colors hover:bg-white/10';
+        button.textContent = `Sem ${sem}`;
+        button.dataset.semester = sem;
+        if (String(sem) === String(semToSelect)) {
+            button.classList.add('active');
+            selectedGroup.semester = String(sem);
+        }
+        button.addEventListener('click', (e) => {
+            isUserInteracting = true;
+            handleSemesterChange(e);
+            setTimeout(() => isUserInteracting = false, 100);
+        });
+        dom.semesterButtons.appendChild(button);
+    });
+
+    if (!selectedGroup.semester && allSemesters.length > 0) {
+        dom.semesterButtons.children[0].click();
+    } else {
+        renderCourseList();
+        renderTimetableGrid();
+    }
+}
+
+
+function handleSemesterChange(e) {
+    selectCourse(null);
+    dom.semesterButtons.querySelectorAll('button').forEach(btn => btn.classList.remove('active'));
+    e.target.classList.add('active');
+    selectedGroup.semester = e.target.dataset.semester;
+    renderCourseList();
+    renderTimetableGrid();
+}
+
+function renderCourseList() {
+    dom.courseList.innerHTML = '';
+    if (!selectedGroup.program || !selectedGroup.semester) {
+        dom.courseList.innerHTML = `<div class="empty-state"><p>Select a program and semester to see courses.</p></div>`;
+        return;
+    }
+
+    const coursesForGroup = DB.courses.filter(c => {
+        return String(c.programName).trim() === String(selectedGroup.program).trim() &&
+               String(c.semester) === String(selectedGroup.semester);
+    });
+
+    if (coursesForGroup.length === 0) {
+        dom.courseList.innerHTML = `<div class="empty-state"><p>No courses found for this semester.</p><p class="text-xs mt-1">You can add them in the 'Data & Settings' tab.</p></div>`;
+        return;
+    }
+
+    const effectiveSchedule = getEffectiveScheduleForGroup(selectedGroup.program, selectedGroup.semester);
+    const scheduledCounts = {};
+    Object.values(effectiveSchedule).forEach(slot => {
+        if (slot.course) {
+            const courseId = getCourseUniqueId(slot.course);
+            scheduledCounts[courseId] = (scheduledCounts[courseId] || 0) + 1;
+        }
+    });
+
+    coursesForGroup.forEach(course => {
+        const courseId = getCourseUniqueId(course);
+        const count = scheduledCounts[courseId] || 0;
+        const card = document.createElement('div');
+        const isSelected = selectedCourse && getCourseUniqueId(selectedCourse) === courseId;
+        card.className = `course-card p-3 rounded-lg border ${isSelected ? 'bg-white/20 border-white/30' : 'bg-white/10 border-transparent'}`;
+        card.dataset.courseId = courseId;
+        card.draggable = true;
+        card.innerHTML = `
+            <div class="font-bold text-white">${course.courseName}</div>
+            <div class="text-sm text-gray-300">Faculty: ${course.facultyName}</div>
+            <div class="text-sm text-gray-400">Type: ${course.courseType}</div>
+            <div class="text-sm mt-1">Scheduled: ${count} / ${course.periodsPerWeek}</div>
+            <div class="w-full bg-black/20 rounded-full h-1.5 mt-2">
+                <div class="bg-cyan-500 h-1.5 rounded-full" style="width: ${count / course.periodsPerWeek * 100}%"></div>
+            </div>`;
+        card.addEventListener('click', () => {
+            selectCourse(course);
+        });
+        dom.courseList.appendChild(card);
+    });
+}
+
+function getEffectiveScheduleForGroup(programName, semester, visited = new Set()) {
+    if (!programName || visited.has(programName)) return {};
+    visited.add(programName);
+
+    const program = DB.programs.find(p => p.programName === programName);
+    if (!program) return {};
+
+    let parentSchedules = {};
+    if (program.parentPrograms && program.parentPrograms.length > 0) {
+        program.parentPrograms.forEach(parentName => {
+            const parentSchedule = getEffectiveScheduleForGroup(parentName, semester, visited);
+            parentSchedules = { ...parentSchedules, ...parentSchedule };
+        });
+    }
+
+    const ownScheduleKey = `${programName}_${semester}`;
+    const ownSchedule = DB.schedule[ownScheduleKey] || {};
+
+    return { ...parentSchedules, ...ownSchedule };
+}
+
+function renderTimetableGrid() {
+    dom.timetableGrid.innerHTML = '';
+    dom.timetableGrid.appendChild(document.createElement('div'));
+    periods.forEach(period => {
+        const header = document.createElement('div');
+        header.className = 'grid-header flex flex-col items-center justify-center text-center';
+        header.innerHTML = `<span class="font-semibold">${period.number}</span><span class="text-xs text-gray-400">${period.time}</span>`;
+        dom.timetableGrid.appendChild(header);
+    });
+
+    const effectiveSchedule = getEffectiveScheduleForGroup(selectedGroup.program, selectedGroup.semester);
+    const lunchPeriod = LUNCH_PERIODS[selectedGroup.semester] || LUNCH_PERIODS.default;
+
+    const currentProgram = DB.programs.find(p => p.programName === selectedGroup.program);
+    const programsInHierarchy = currentProgram ? [currentProgram.programName, ...(currentProgram.parentPrograms || [])] : [];
+    const uniqueHierarchy = [...new Set(programsInHierarchy)];
+
+    days.forEach(day => {
+        const dayHeader = document.createElement('div');
+        dayHeader.className = 'grid-header flex items-center justify-center';
+        dayHeader.textContent = day;
+        dom.timetableGrid.appendChild(dayHeader);
+
+        periods.forEach(period => {
+            const slot = document.createElement('div');
+            slot.className = 'time-slot';
+            slot.dataset.day = day;
+            slot.dataset.period = period.number;
+
+            let fixedBlock = null;
+            for (const progName of uniqueHierarchy) {
+                const isExcluded = progName.toLowerCase().includes('dce') || progName.toLowerCase().includes('btech');
+                if (!isExcluded) {
+                    const block = FIXED_BLOCKS.find(b =>
+                        b.semester == selectedGroup.semester &&
+                        b.day === day &&
+                        b.periods.includes(period.number)
+                    );
+                    if (block) {
+                        fixedBlock = block;
+                        break;
+                    }
+                }
+            }
+
+            if (fixedBlock) {
+                slot.classList.add('fixed-block');
+                slot.innerHTML = `<div class="scheduled-item flex items-center justify-center"><span class="course-name">${fixedBlock.label}</span></div>`;
+                dom.timetableGrid.appendChild(slot);
+                return;
+            }
+
+            if (period.number === lunchPeriod) {
+                slot.classList.add('lunch');
+                slot.textContent = 'LUNCH';
+            } else {
+                const slotKey = `${day}_${period.number}`;
+                const scheduledItem = effectiveSchedule[slotKey];
+                if (scheduledItem?.course) {
+                    const courseId = getCourseUniqueId(scheduledItem.course);
+                    if (!courseColors[courseId]) {
+                        courseColors[courseId] = colorPalette[Object.keys(courseColors).length % colorPalette.length];
+                    }
+                    slot.style.backgroundColor = courseColors[courseId];
+
+                    let typeClass = '';
+                    const courseType = scheduledItem.course.courseType?.toLowerCase();
+                    if (courseType === 'applied') typeClass = 'applied';
+                    else if (courseType === 'theory') typeClass = 'theory';
+
+                    const isCommon = scheduledItem.course.programName !== selectedGroup.program;
+                    if (isCommon) typeClass += ' is-common-course';
+
+                    slot.innerHTML = `
+                        <div class="scheduled-item ${typeClass}">
+                            <span class="course-name">${scheduledItem.course.courseName}</span>
+                            <span class="faculty-name">${scheduledItem.facultyName}</span>
+                        </div>
+                        <div class="delete-btn" data-day="${day}" data-period="${period.number}">&#x2715;</div>`;
+                    slot.querySelector('.delete-btn').addEventListener('click', (e) => {
+                        e.stopPropagation();
+                        handleDelete(day, period.number);
+                    });
+                }
+            }
+            dom.timetableGrid.appendChild(slot);
+        });
+    });
+    highlightClashSlots();
+}
+
+function renderFacultyView(initialFaculty = null) {
+     const facultyOptions = DB.faculty.map(f => ({
+         text: `${f.facultyName} (${f.departmentName})`,
+         value: f.facultyName
+     })).sort((a, b) => a.text.localeCompare(b.text));
+
+    const facultyToSelect = initialFaculty || selectedFaculty.name || (facultyOptions[0]?.value || null);
+    populateSelect(dom.facultySelect, facultyOptions, true, facultyToSelect);
+
+    selectedFaculty.name = dom.facultySelect.value;
+    renderFacultyTimetable();
+    renderFacultyWorkload();
+}
+
+function handleFacultyChange() {
+    selectedFaculty.name = dom.facultySelect.value;
+    renderFacultyTimetable();
+    renderFacultyWorkload();
+}
+
+function renderFacultyWorkload() {
+    if (!selectedFaculty.name) {
+        dom.facultyWorkload.innerHTML = '';
+        return;
+    }
+    const facultyMember = DB.faculty.find(f => f.facultyName === selectedFaculty.name);
+    const workloadLimit = facultyMember ? facultyMember.workloadLimit : DB.workloadLimit;
+
+    const uniqueSlots = new Set();
+    Object.values(DB.schedule).forEach(progSched => {
+        Object.entries(progSched).forEach(([slotKey, slotData]) => {
+            if (slotData.facultyName === selectedFaculty.name) {
+               uniqueSlots.add(slotKey);
+            }
+        });
+    });
+    const totalPeriods = uniqueSlots.size;
+    let warning = totalPeriods > workloadLimit ? `<span class="text-red-500 font-bold">Workload warning! (Limit: ${workloadLimit})</span>` : '';
+    dom.facultyWorkload.innerHTML = `<p class="font-semibold text-white">Weekly Workload:</p><p>Scheduled Periods: <span class="font-bold">${totalPeriods} / ${workloadLimit}</span></p>${warning}`;
+}
+
+function renderFacultyTimetable() {
+    dom.facultyTimetableGrid.innerHTML = '';
+    if (!selectedFaculty.name) {
+        dom.facultyTimetableGrid.innerHTML = `<div class="col-span-full empty-state"><p>Select a faculty member to view their schedule.</p></div>`;
+        return;
+    }
+    dom.facultyTimetableGrid.appendChild(document.createElement('div'));
+    periods.forEach(period => {
+        const header = document.createElement('div');
+        header.className = 'grid-header flex flex-col items-center justify-center text-center';
+        header.innerHTML = `<span class="font-semibold">${period.number}</span><span class="text-xs text-gray-400">${period.time}</span>`;
+        dom.facultyTimetableGrid.appendChild(header);
+    });
+
+    const facultySchedule = facultyScheduleMap[selectedFaculty.name] || {};
+
+    const isFacultyOnFixedDuty = (day, periodNumber) => {
+        const teachesFixedBlockCourse = DB.courses.some(c =>
+            c.facultyName === selectedFaculty.name &&
+            FIXED_BLOCKS.some(fb => fb.label.toLowerCase() === c.courseName.toLowerCase())
+        );
+        if (!teachesFixedBlockCourse) return null;
+
+        const fixedBlock = FIXED_BLOCKS.find(b =>
+            b.day === day && b.periods.includes(periodNumber)
+        );
+        return fixedBlock;
+    };
+
+    days.forEach(day => {
+        const dayHeader = document.createElement('div');
+        dayHeader.className = 'grid-header flex items-center justify-center';
+        dayHeader.textContent = day;
+        dom.facultyTimetableGrid.appendChild(dayHeader);
+        periods.forEach(period => {
+            const slot = document.createElement('div');
+            slot.className = 'time-slot';
+
+            const fixedBlock = isFacultyOnFixedDuty(day, period.number);
+            if (fixedBlock) {
+                 slot.classList.add('fixed-block');
+                 slot.innerHTML = `<div class="scheduled-item flex items-center justify-center"><span class="course-name">${fixedBlock.label}</span></div>`;
+            } else {
+                const scheduledItem = facultySchedule[`${day}_${period.number}`];
+                if (scheduledItem) {
+                    slot.style.backgroundColor = 'var(--main-color)';
+
+                    let typeClass = '';
+                    const courseType = scheduledItem.course.courseType?.toLowerCase();
+                    if (courseType === 'applied') typeClass = 'applied';
+                    else if (courseType === 'theory') typeClass = 'theory';
+
+                    slot.innerHTML = `
+                        <div class="scheduled-item ${typeClass}">
+                            <span class="course-name">${scheduledItem.course.courseName}</span>
+                            <span class="faculty-name text-xs">For: ${scheduledItem.programName} (Sem ${scheduledItem.semester})</span>
+                        </div>`;
+                }
+            }
+            dom.facultyTimetableGrid.appendChild(slot);
+        });
+    });
+}
+
+function renderManageView() {
+    dom.manage.workloadLimitInput.value = DB.workloadLimit;
+
+    // Individual Programs
+    const programSearchTerm = dom.manage.programSearch.value.toLowerCase();
+    const filteredPrograms = DB.programs.filter(p => p.programName.toLowerCase().includes(programSearchTerm));
+    dom.manage.programList.innerHTML = '';
+    if(filteredPrograms.length === 0) {
+        dom.manage.programList.innerHTML = `<div class="empty-state"><p>No programs found.</p></div>`;
+    } else {
+        filteredPrograms.sort((a,b) => a.programName.localeCompare(b.programName)).forEach(program => {
+            const index = DB.programs.indexOf(program);
+            const item = document.createElement('div');
+            item.className = 'p-3 rounded-lg border border-white/10 bg-white/5';
+            item.innerHTML = `
+                <div>
+                    <div class="font-semibold text-white">${program.programName}</div>
+                    <div class="text-sm text-gray-300">${program.departmentName}</div>
+                    <div class="text-xs text-gray-400 mt-1">Semesters: ${program.semesters}</div>
+                    <div class="text-xs text-gray-400 mt-1">Parents: ${program.parentPrograms?.join(', ') || 'None'}</div>
+                </div>
+                <div class="mt-2 space-x-2">
+                    <button class="px-2 py-1 text-xs rounded bg-amber-500 hover:bg-amber-600 text-white" data-index="${index}">Edit</button>
+                    <button class="px-2 py-1 text-xs rounded bg-red-600 hover:bg-red-700 text-white" data-index="${index}">Delete</button>
+                </div>
+            `;
+            item.querySelector('.bg-amber-500').addEventListener('click', () => handleEditProgram(index));
+            item.querySelector('.bg-red-600').addEventListener('click', () => handleDeleteProgram(index));
+            dom.manage.programList.appendChild(item);
+        });
+    }
+
+    // Individual Faculty
+    const facultySearchTerm = dom.manage.facultySearch.value.toLowerCase();
+    const filteredFaculty = DB.faculty.filter(f => f.facultyName.toLowerCase().includes(facultySearchTerm));
+    dom.manage.facultyList.innerHTML = '';
+    if (filteredFaculty.length === 0) {
+        dom.manage.facultyList.innerHTML = `<div class="empty-state"><p>No faculty members found.</p></div>`;
+    } else {
+        filteredFaculty.sort((a,b) => a.facultyName.localeCompare(b.facultyName)).forEach(faculty => {
+            const index = DB.faculty.indexOf(faculty);
+            const item = document.createElement('div');
+            item.className = 'p-3 rounded-lg border border-white/10 bg-white/5 flex justify-between items-center';
+            item.innerHTML = `
+                <div>
+                    <div class="font-semibold text-white">${faculty.facultyName}</div>
+                    <div class="text-sm text-gray-300">${faculty.departmentName}</div>
+                    <div class="text-sm text-gray-400 mt-1">Workload Limit: <b>${faculty.workloadLimit || DB.workloadLimit}</b> periods</div>
+                </div>
+                <div class="space-x-2">
+                    <button class="px-2 py-1 text-xs rounded bg-amber-500 hover:bg-amber-600 text-white" data-index="${index}">Edit</button>
+                    <button class="px-2 py-1 text-xs rounded bg-red-600 hover:bg-red-700 text-white" data-index="${index}">Delete</button>
+                </div>
+            `;
+            item.querySelector('.bg-amber-500').addEventListener('click', () => handleEditFaculty(index));
+            item.querySelector('.bg-red-600').addEventListener('click', () => handleDeleteFaculty(index));
+            dom.manage.facultyList.appendChild(item);
+        });
+    }
+
+    // Individual Courses
+    const courseSearchTerm = dom.manage.courseSearch.value.toLowerCase();
+    const filteredCourses = DB.courses.filter(c => c.courseName.toLowerCase().includes(courseSearchTerm));
+    dom.manage.courseList.innerHTML = '';
+    if (filteredCourses.length === 0) {
+        dom.manage.courseList.innerHTML = `<div class="empty-state"><p>No courses found.</p></div>`;
+    } else {
+        filteredCourses.sort((a,b) => a.courseName.localeCompare(b.courseName)).forEach(course => {
+            const index = DB.courses.indexOf(course);
+            const item = document.createElement('div');
+            item.className = 'p-3 rounded-lg border border-white/10 bg-white/5';
+            item.innerHTML = `
+                <div class="flex justify-between items-start">
+                    <div>
+                        <div class="font-semibold text-white">${course.courseName} (${course.courseType})</div>
+                        <div class="text-sm text-gray-300">For: ${course.programName} - Sem ${course.semester}</div>
+                         <div class="text-sm text-gray-300">Faculty: ${course.facultyName}</div>
+                    </div>
+                    <div class="space-x-2 flex-shrink-0 ml-2">
+                        <button class="px-2 py-1 text-xs rounded bg-amber-500 hover:bg-amber-600 text-white" data-index="${index}">Edit</button>
+                        <button class="px-2 py-1 text-xs rounded bg-red-600 hover:bg-red-700 text-white" data-index="${index}">Delete</button>
+                    </div>
+                </div>
+            `;
+            item.querySelector('.bg-amber-500').addEventListener('click', () => handleEditCourse(index));
+            item.querySelector('.bg-red-600').addEventListener('click', () => handleDeleteCourse(index));
+            dom.manage.courseList.appendChild(item);
+        });
+    }
+}
+
+function toggleEditMode(mode) {
+    if (mode === 'bulk') {
+        dom.manage.individualEditView.classList.add('hidden');
+        dom.manage.bulkEditView.classList.remove('hidden');
+        dom.manage.modeBulkBtn.classList.add('active');
+        dom.manage.modeIndividualBtn.classList.remove('active');
+        renderBulkEditForms();
+    } else { // individual
+        dom.manage.individualEditView.classList.remove('hidden');
+        dom.manage.bulkEditView.classList.add('hidden');
+        dom.manage.modeIndividualBtn.classList.add('active');
+        dom.manage.modeBulkBtn.classList.remove('active');
+        renderManageView();
+    }
+}
+
+function renderBulkEditForms() {
+    dom.manage.bulkDepartmentsTextarea.value = getUniqueDepartments().join('\n');
+
+    dom.manage.bulkProgramsList.innerHTML = '';
+    DB.programs.forEach(p => addBulkProgramRow(p));
+
+    dom.manage.bulkFacultyList.innerHTML = '';
+    DB.faculty.forEach(f => addBulkFacultyRow(f));
+
+    dom.manage.bulkCoursesList.innerHTML = '';
+    DB.courses.forEach(c => addBulkCourseRow(c));
+}
+
+function updateBulkFormDropdowns() {
+    const temp = getTempBulkData();
+
+    const updateSelect = (selectElement, options, selectedValue) => {
+        const currentVal = selectedValue || selectElement.value;
+        selectElement.innerHTML = options.map(opt => `<option value="${opt}" ${opt === currentVal ? 'selected' : ''}>${opt}</option>`).join('');
+        selectElement.value = currentVal;
+    };
+
+    dom.manage.bulkProgramsList.querySelectorAll('.bulk-form-row').forEach(row => {
+        const select = row.querySelector('select');
+        updateSelect(select, temp.departments, select.value);
+    });
+
+    dom.manage.bulkFacultyList.querySelectorAll('.bulk-form-row').forEach(row => {
+        const select = row.querySelector('select');
+        updateSelect(select, temp.departments, select.value);
+    });
+
+    dom.manage.bulkCoursesList.querySelectorAll('.bulk-form-row').forEach(row => {
+        const programSelect = row.querySelectorAll('select')[0];
+        const facultySelect = row.querySelectorAll('select')[1];
+        updateSelect(programSelect, temp.programs, programSelect.value);
+        updateSelect(facultySelect, temp.faculty, facultySelect.value);
+    });
+}
+
+function getTempBulkData() {
+    const departments = dom.manage.bulkDepartmentsTextarea.value.split('\n').map(line => line.trim()).filter(Boolean);
+    const programs = Array.from(dom.manage.bulkProgramsList.querySelectorAll('.bulk-form-row')).map(row => row.querySelector('input').value.trim()).filter(Boolean);
+    const faculty = Array.from(dom.manage.bulkFacultyList.querySelectorAll('.bulk-form-row')).map(row => row.querySelector('input').value.trim()).filter(Boolean);
+    return { departments, programs, faculty };
+}
+
+function addBulkProgramRow(data = {}) {
+    const { departments } = getTempBulkData();
+    const row = document.createElement('div');
+    row.className = 'bulk-form-row';
+    row.style.gridTemplateColumns = '3fr 3fr 1fr 3fr 1fr';
+    row.innerHTML = `
+        <input type="text" placeholder="Program Name" class="p-2 text-sm" value="${data.programName || ''}">
+        <select class="p-2 text-sm">${departments.map(d => `<option value="${d}" ${d === data.departmentName ? 'selected' : ''}>${d}</option>`).join('')}</select>
+        <input type="number" placeholder="Sems" class="p-2 text-sm" value="${data.semesters || ''}">
+        <input type="text" placeholder="Parent Programs (comma-sep)" class="p-2 text-sm" value="${(data.parentPrograms || []).join(',')}">
+        <button class="px-2 py-1 bg-red-700 text-white rounded-md text-xs">Remove</button>
+    `;
+    row.querySelector('button').addEventListener('click', () => row.remove());
+    dom.manage.bulkProgramsList.appendChild(row);
+}
+
+function addBulkFacultyRow(data = {}) {
+    const { departments } = getTempBulkData();
+    const row = document.createElement('div');
+    row.className = 'bulk-form-row';
+    row.style.gridTemplateColumns = '3fr 3fr 2fr 1fr';
+    row.innerHTML = `
+        <input type="text" placeholder="Faculty Name" class="p-2 text-sm" value="${data.facultyName || ''}">
+        <select class="p-2 text-sm">${departments.map(d => `<option value="${d}" ${d === data.departmentName ? 'selected' : ''}>${d}</option>`).join('')}</select>
+        <input type="number" placeholder="Workload Limit" class="p-2 text-sm" value="${data.workloadLimit || ''}">
+        <button class="px-2 py-1 bg-red-700 text-white rounded-md text-xs">Remove</button>
+    `;
+    row.querySelector('button').addEventListener('click', () => row.remove());
+    dom.manage.bulkFacultyList.appendChild(row);
+}
+
+function addBulkCourseRow(data = {}) {
+    const { programs, faculty } = getTempBulkData();
+    const row = document.createElement('div');
+    row.className = 'bulk-form-row';
+    row.style.gridTemplateColumns = '3fr 1fr 4fr 1.5fr 1fr 3fr auto';
+    row.innerHTML = `
+        <select class="p-2 text-sm">${programs.map(p => `<option value="${p}" ${p === data.programName ? 'selected' : ''}>${p}</option>`).join('')}</select>
+        <input type="number" placeholder="Sem" class="p-2 text-sm" value="${data.semester || ''}">
+        <input type="text" placeholder="Course Name" class="p-2 text-sm" value="${data.courseName || ''}">
+        <select class="p-2 text-sm">
+            <option value="Theory" ${data.courseType === 'Theory' ? 'selected' : ''}>Theory</option>
+            <option value="Applied" ${data.courseType === 'Applied' ? 'selected' : ''}>Applied</option>
+        </select>
+        <input type="number" placeholder="Periods" class="p-2 text-sm" value="${data.periodsPerWeek || ''}">
+        <select class="p-2 text-sm">${faculty.map(f => `<option value="${f}" ${f === data.facultyName ? 'selected' : ''}>${f}</option>`).join('')}</select>
+        <button class="px-2 py-1 bg-red-700 text-white rounded-md text-xs">Remove</button>
+    `;
+    row.querySelector('button').addEventListener('click', () => row.remove());
+    dom.manage.bulkCoursesList.appendChild(row);
+}
+
+function handleSaveBulkData() {
+    try {
+        const newDepartments = dom.manage.bulkDepartmentsTextarea.value.split('\n')
+            .map(line => ({ departmentName: line.trim() }))
+            .filter(d => d.departmentName);
+
+        const newPrograms = Array.from(dom.manage.bulkProgramsList.querySelectorAll('.bulk-form-row')).map(row => {
+            const inputs = row.querySelectorAll('input, select');
+            return {
+                programName: inputs[0].value.trim(),
+                departmentName: inputs[1].value,
+                semesters: parseInt(inputs[2].value) || 6,
+                parentPrograms: inputs[3].value.split(',').map(p => p.trim()).filter(p => p)
+            };
+        }).filter(p => p.programName);
+
+        const newFaculty = Array.from(dom.manage.bulkFacultyList.querySelectorAll('.bulk-form-row')).map(row => {
+            const inputs = row.querySelectorAll('input, select');
+            return {
+                facultyName: inputs[0].value.trim(),
+                departmentName: inputs[1].value,
+                workloadLimit: parseInt(inputs[2].value) || DB.workloadLimit
+            };
+        }).filter(f => f.facultyName);
+
+        const newCourses = Array.from(dom.manage.bulkCoursesList.querySelectorAll('.bulk-form-row')).map(row => {
+            const inputs = row.querySelectorAll('input, select');
+            return {
+                programName: inputs[0].value,
+                semester: parseInt(inputs[1].value) || 1,
+                courseName: inputs[2].value.trim(),
+                courseType: inputs[3].value,
+                periodsPerWeek: parseInt(inputs[4].value) || 4,
+                facultyName: inputs[5].value
+            };
+        }).filter(c => c.programName && c.courseName);
+
+        DB.departments = newDepartments;
+        DB.programs = newPrograms;
+        DB.faculty = newFaculty;
+        DB.courses = newCourses;
+        DB.schedule = {};
+
+        saveState();
+        Swal.fire('Success', 'Bulk data saved. Note: All existing schedules were cleared.', 'success');
+        toggleEditMode('individual');
+
+    } catch (error) {
+        Swal.fire('Error', `Could not save bulk data. Please check the forms. Error: ${error.message}`, 'error');
+    }
+}
+
+function handleWorkloadLimitChange(e) {
+    const newLimit = parseInt(e.target.value, 10);
+    if (!isNaN(newLimit) && newLimit > 0) {
+        DB.workloadLimit = newLimit;
+        saveState();
+        Swal.fire({
+            toast: true,
+            position: 'top-end',
+            icon: 'success',
+            title: 'Default workload limit saved!',
+            showConfirmButton: false,
+            timer: 1500
+        });
+        renderFacultyView();
+    }
+}
+
+async function handleAddProgram() {
+    const departmentOptions = getUniqueDepartments();
+    const { value: formValues } = await Swal.fire({
+        title: 'Add New Program',
+        html: `
+            <input id="swal-prog-name" class="swal2-input" placeholder="Program Name">
+            <input id="swal-dept-name" class="swal2-input" list="depts" placeholder="Department Name">
+            <datalist id="depts">${departmentOptions.map(d => `<option value="${d}"></option>`).join('')}</datalist>
+            <input id="swal-semesters" type="number" class="swal2-input" placeholder="Number of Semesters">
+            <input id="swal-parents" class="swal2-input" placeholder="Parent Programs (comma-separated)">
+        `,
+        focusConfirm: false,
+        preConfirm: () => [
+            document.getElementById('swal-prog-name').value,
+            document.getElementById('swal-dept-name').value,
+            document.getElementById('swal-semesters').value,
+            document.getElementById('swal-parents').value
+        ]
+    });
+
+    if (formValues && formValues[0] && formValues[1] && formValues[2]) {
+        DB.programs.push({
+            programName: formValues[0],
+            departmentName: formValues[1],
+            semesters: parseInt(formValues[2]),
+            parentPrograms: formValues[3] ? formValues[3].split(',').map(p => p.trim()) : []
+        });
+        saveState();
+    }
+}
+
+async function handleEditProgram(index) {
+    const program = DB.programs[index];
+    const departmentOptions = getUniqueDepartments();
+    const { value: formValues } = await Swal.fire({
+        title: 'Edit Program',
+        html: `
+            <input id="swal-prog-name" class="swal2-input" value="${program.programName}">
+            <input id="swal-dept-name" class="swal2-input" list="depts" value="${program.departmentName}">
+            <datalist id="depts">${departmentOptions.map(d => `<option value="${d}"></option>`).join('')}</datalist>
+            <input id="swal-semesters" type="number" class="swal2-input" value="${program.semesters}">
+            <input id="swal-parents" class="swal2-input" value="${(program.parentPrograms || []).join(', ')}">
+        `,
+        focusConfirm: false,
+        preConfirm: () => [
+            document.getElementById('swal-prog-name').value,
+            document.getElementById('swal-dept-name').value,
+            document.getElementById('swal-semesters').value,
+            document.getElementById('swal-parents').value
+        ]
+    });
+
+    if (formValues && formValues[0] && formValues[1] && formValues[2]) {
+        const oldName = DB.programs[index].programName;
+        const newName = formValues[0];
+
+        DB.programs[index] = {
+            programName: newName,
+            departmentName: formValues[1],
+            semesters: parseInt(formValues[2]),
+            parentPrograms: formValues[3] ? formValues[3].split(',').map(p => p.trim()) : []
+        };
+
+        if (oldName !== newName) {
+            DB.courses.forEach(c => { if(c.programName === oldName) c.programName = newName; });
+            Object.keys(DB.schedule).forEach(key => {
+                if (key.startsWith(`${oldName}_`)) {
+                    const newKey = key.replace(oldName, newName);
+                    DB.schedule[newKey] = DB.schedule[key];
+                    delete DB.schedule[key];
+                }
+            });
+            DB.programs.forEach(p => {
+                if (p.parentPrograms && p.parentPrograms.includes(oldName)) {
+                    p.parentPrograms = p.parentPrograms.map(parent => parent === oldName ? newName : parent);
+                }
+            });
+        }
+
+        saveState();
+    }
+}
+
+function handleDeleteProgram(index) {
+    const program = DB.programs[index];
+    Swal.fire({
+        title: `Delete ${program.programName}?`,
+        text: "This will remove the program, all its courses, and all its schedule entries. This action is irreversible.",
+        icon: 'warning',
+        showCancelButton: true,
+        confirmButtonColor: '#d33',
+        cancelButtonColor: '#3085d6',
+        confirmButtonText: 'Yes, delete it!'
+    }).then((result) => {
+        if (result.isConfirmed) {
+            const nameToDelete = program.programName;
+            const semestersToDelete = program.semesters;
+
+            for(let i = 1; i <= semestersToDelete; i++) {
+                const scheduleKey = `${nameToDelete}_${i}`;
+                if(DB.schedule[scheduleKey]) {
+                    delete DB.schedule[scheduleKey];
+                }
+            }
+
+            DB.programs.splice(index, 1);
+            DB.courses = DB.courses.filter(c => c.programName !== nameToDelete);
+
+            DB.programs.forEach(p => {
+                if (p.parentPrograms && p.parentPrograms.includes(nameToDelete)) {
+                    p.parentPrograms = p.parentPrograms.filter(parent => parent !== nameToDelete);
+                }
+            });
+
+            saveState();
+            Swal.fire('Deleted!', `${nameToDelete} has been removed.`, 'success');
+        }
+    });
+}
+
+async function handleAddFaculty() {
+    const departmentOptions = getUniqueDepartments();
+    const { value: formValues } = await Swal.fire({
+        title: 'Add New Faculty Member',
+        html:
+            '<input id="swal-input1" class="swal2-input" placeholder="Faculty Name">' +
+            `<input id="swal-input2" class="swal2-input" list="depts" placeholder="Department Name">` +
+            `<datalist id="depts">${departmentOptions.map(d => `<option value="${d}"></option>`).join('')}</datalist>`+
+            `<input id="swal-input3" type="number" class="swal2-input" placeholder="Workload Limit (e.g., ${DB.workloadLimit})">`,
+        focusConfirm: false,
+        preConfirm: () => {
+            return [
+                document.getElementById('swal-input1').value,
+                document.getElementById('swal-input2').value,
+                document.getElementById('swal-input3').value
+            ]
+        }
+    });
+
+    if (formValues && formValues[0]) {
+        const limit = parseInt(formValues[2], 10);
+        DB.faculty.push({
+            facultyName: formValues[0],
+            departmentName: formValues[1],
+            workloadLimit: isNaN(limit) ? DB.workloadLimit : limit
+        });
+        saveState();
+    }
+}
+
+async function handleEditFaculty(index) {
+    const faculty = DB.faculty[index];
+    const departmentOptions = getUniqueDepartments();
+
+    const { value: formValues } = await Swal.fire({
+        title: 'Edit Faculty Member',
+        html:
+            `<input id="swal-input1" class="swal2-input" placeholder="Faculty Name" value="${faculty.facultyName}">` +
+            `<input id="swal-input2" class="swal2-input" list="depts" placeholder="Department Name" value="${faculty.departmentName}">` +
+             `<datalist id="depts">${departmentOptions.map(d => `<option value="${d}"></option>`).join('')}</datalist>`+
+            `<input id="swal-input3" type="number" class="swal2-input" placeholder="Workload Limit" value="${faculty.workloadLimit || DB.workloadLimit}">`,
+        focusConfirm: false,
+        preConfirm: () => {
+            return [
+                document.getElementById('swal-input1').value,
+                document.getElementById('swal-input2').value,
+                document.getElementById('swal-input3').value
+            ]
+        }
+    });
+
+    if (formValues && formValues[0]) {
+        const oldName = DB.faculty[index].facultyName;
+        const newName = formValues[0];
+        const limit = parseInt(formValues[2], 10);
+
+        DB.faculty[index] = {
+            facultyName: newName,
+            departmentName: formValues[1],
+            workloadLimit: isNaN(limit) ? DB.workloadLimit : limit
+        };
+
+        if (oldName !== newName) {
+            DB.courses.forEach(c => { if(c.facultyName === oldName) c.facultyName = newName; });
+            Object.values(DB.schedule).forEach(progSched => {
+                Object.values(progSched).forEach(slot => {
+                    if(slot.facultyName === oldName) slot.facultyName = newName;
+                });
+            });
+        }
+
+        saveState();
+    }
+}
+
+function handleDeleteFaculty(index) {
+    const facultyName = DB.faculty[index].facultyName;
+    Swal.fire({
+        title: `Delete ${facultyName}?`,
+        text: "This will remove the faculty member. Any courses assigned to them will need to be reassigned. This action cannot be undone.",
+        icon: 'warning',
+        showCancelButton: true,
+        confirmButtonColor: '#d33',
+        cancelButtonColor: '#3085d6',
+        confirmButtonText: 'Yes, delete it!'
+    }).then((result) => {
+        if (result.isConfirmed) {
+            DB.faculty.splice(index, 1);
+            DB.courses.forEach(c => { if(c.facultyName === facultyName) c.facultyName = "Unassigned"; });
+            Object.values(DB.schedule).forEach(progSched => {
+                Object.keys(progSched).forEach(slotKey => {
+                    if(progSched[slotKey].facultyName === facultyName) {
+                        progSched[slotKey].facultyName = "Unassigned";
+                    }
+                });
+            });
+            saveState();
+            Swal.fire('Deleted!', `${facultyName} has been removed.`, 'success');
+        }
+    });
+}
+
+async function handleAddCourse() {
+    const programOptions = DB.programs.map(p => p.programName).sort();
+    const facultyOptions = ["Unassigned", ...DB.faculty.map(f => f.facultyName).sort()];
+
+    const { value: formValues } = await Swal.fire({
+        title: 'Add New Course',
+        html: `
+            <input id="swal-name" class="swal2-input" placeholder="Course Name">
+            <select id="swal-prog" class="swal2-input">${programOptions.map(p => `<option value="${p}">${p}</option>`).join('')}</select>
+            <input id="swal-sem" type="number" class="swal2-input" placeholder="Semester">
+            <select id="swal-faculty" class="swal2-input">${facultyOptions.map(f => `<option value="${f}">${f}</option>`).join('')}</select>
+            <input id="swal-periods" type="number" class="swal2-input" placeholder="Periods per Week">
+            <select id="swal-type" class="swal2-input"><option>Theory</option><option>Applied</option></select>
+        `,
+        focusConfirm: false,
+        preConfirm: () => [
+            document.getElementById('swal-name').value, document.getElementById('swal-prog').value,
+            document.getElementById('swal-sem').value, document.getElementById('swal-faculty').value,
+            document.getElementById('swal-periods').value, document.getElementById('swal-type').value
+        ]
+    });
+
+    if (formValues && formValues.every(v => v)) {
+        DB.courses.push({
+            courseName: formValues[0], programName: formValues[1],
+            semester: parseInt(formValues[2]), facultyName: formValues[3],
+            periodsPerWeek: parseInt(formValues[4]), courseType: formValues[5]
+        });
+        saveState();
+    }
+}
+
+async function handleEditCourse(index) {
+    const course = DB.courses[index];
+    const programOptions = DB.programs.map(p => p.programName).sort();
+    const facultyOptions = ["Unassigned", ...DB.faculty.map(f => f.facultyName).sort()];
+
+    const { value: formValues } = await Swal.fire({
+        title: 'Edit Course',
+        html: `
+            <input id="swal-name" class="swal2-input" value="${course.courseName}">
+            <select id="swal-prog" class="swal2-input">${programOptions.map(p => `<option value="${p}" ${p === course.programName ? 'selected' : ''}>${p}</option>`).join('')}</select>
+            <input id="swal-sem" type="number" class="swal2-input" value="${course.semester}">
+            <select id="swal-faculty" class="swal2-input">${facultyOptions.map(f => `<option value="${f}" ${f === course.facultyName ? 'selected' : ''}>${f}</option>`).join('')}</select>
+            <input id="swal-periods" type="number" class="swal2-input" value="${course.periodsPerWeek}">
+            <select id="swal-type" class="swal2-input">
+                <option ${course.courseType === 'Theory' ? 'selected' : ''}>Theory</option>
+                <option ${course.courseType === 'Applied' ? 'selected' : ''}>Applied</option>
+            </select>
+        `,
+        focusConfirm: false,
+        preConfirm: () => [
+            document.getElementById('swal-name').value, document.getElementById('swal-prog').value,
+            document.getElementById('swal-sem').value, document.getElementById('swal-faculty').value,
+            document.getElementById('swal-periods').value, document.getElementById('swal-type').value
+        ]
+    });
+
+    if (formValues && formValues.every(v => v)) {
+        DB.courses[index] = {
+            courseName: formValues[0], programName: formValues[1],
+            semester: parseInt(formValues[2]), facultyName: formValues[3],
+            periodsPerWeek: parseInt(formValues[4]), courseType: formValues[5]
+        };
+        saveState();
+    }
+}
+
+function handleDeleteCourse(index) {
+    const course = DB.courses[index];
+    const courseName = course.courseName;
+     Swal.fire({
+        title: `Delete ${courseName}?`,
+        text: "This will remove the course and all its scheduled slots. This action cannot be undone.",
+        icon: 'warning',
+        showCancelButton: true,
+        confirmButtonColor: '#d33',
+        cancelButtonColor: '#3085d6',
+        confirmButtonText: 'Yes, delete it!'
+    }).then((result) => {
+        if (result.isConfirmed) {
+            const courseIdToDelete = getCourseUniqueId(course);
+            DB.courses.splice(index, 1);
+            Object.values(DB.schedule).forEach(progSched => {
+                Object.keys(progSched).forEach(slotKey => {
+                    if(progSched[slotKey].course && getCourseUniqueId(progSched[slotKey].course) === courseIdToDelete) {
+                        delete progSched[slotKey];
+                    }
+                });
+            });
+            saveState();
+            Swal.fire('Deleted!', `${courseName} has been removed.`, 'success');
+        }
+    });
+}
+
+function selectCourse(course) {
+    selectedCourse = course;
+    renderCourseList();
+    highlightClashSlots();
+}
+
+function highlightClashSlots() {
+    document.querySelectorAll('.time-slot').forEach(slot => slot.classList.remove('clash-highlight'));
+    if (!selectedCourse) return;
+
+    document.querySelectorAll('.time-slot:not(.lunch):not(.fixed-block)').forEach(slot => {
+        const { day, period } = slot.dataset;
+        if (isSlotClashing(day, parseInt(period), selectedCourse)) {
+            slot.classList.add('clash-highlight');
+        }
+    });
+}
+
+function isSlotClashing(day, period, courseForSlot) {
+    const programsPotentiallyAffected = [
+        courseForSlot.programName,
+        ...findAllChildPrograms(courseForSlot.programName)
+    ];
+    const uniquePrograms = [...new Set(programsPotentiallyAffected)];
+
+    for (const progName of uniquePrograms) {
+        const isExcluded = progName.toLowerCase().includes('dce') || progName.toLowerCase().includes('btech');
+        if (!isExcluded) {
+            const hasFixedBlock = FIXED_BLOCKS.some(b =>
+                b.semester == courseForSlot.semester &&
+                b.day === day &&
+                b.periods.includes(period)
+            );
+            if (hasFixedBlock) return true;
+        }
+    }
+
+    if (checkForFacultyClash(courseForSlot.facultyName, day, period)) {
+        return true;
+    }
+
+    const programsToCheckForSchedule = [courseForSlot.programName, ...findAllChildPrograms(courseForSlot.programName)];
+    const slotKey = `${day}_${period}`;
+    for (const progName of programsToCheckForSchedule) {
+        const effectiveSchedule = getEffectiveScheduleForGroup(progName, courseForSlot.semester);
+         if (effectiveSchedule[slotKey]) {
+              return true;
+         }
+    }
+    return false;
+}
+
+async function scheduleCourseAt(day, period, courseToSchedule) {
+    if (isSlotClashing(day, period, courseToSchedule)) {
+        const facultyClash = checkForFacultyClash(courseToSchedule.facultyName, day, period);
+        if (facultyClash) {
+            Swal.fire({ icon: 'error', title: 'Faculty Clash!', html: `<b>${facultyClash.facultyName}</b> is already scheduled for <b>${facultyClash.course.courseName}</b> for <b>${facultyClash.programName} (Sem ${facultyClash.semester})</b> at this time.` });
+        } else {
+            Swal.fire('Slot Taken', `This time slot is already occupied by another course for this student group or a fixed block.`, 'error');
+        }
+        return;
+    }
+
+    const scheduleKey = `${courseToSchedule.programName}_${courseToSchedule.semester}`;
+    if (!DB.schedule[scheduleKey]) {
+        DB.schedule[scheduleKey] = {};
+    }
+    const slotKey = `${day}_${period}`;
+    DB.schedule[scheduleKey][slotKey] = { course: courseToSchedule, facultyName: courseToSchedule.facultyName };
+
+    saveState();
+}
+
+function handleGridClick(e) {
+    const slot = e.target.closest('.time-slot');
+    if (!slot || slot.classList.contains('lunch') || slot.classList.contains('fixed-block') || !selectedCourse) return;
+    const { day, period } = slot.dataset;
+    scheduleCourseAt(day, parseInt(period), selectedCourse);
+}
+
+function handleDelete(day, period) {
+    const effectiveSchedule = getEffectiveScheduleForGroup(selectedGroup.program, selectedGroup.semester);
+    const slotKey = `${day}_${period}`;
+    const scheduledItem = effectiveSchedule[slotKey];
+
+    if (!scheduledItem) return;
+
+    const courseOwnerProgram = scheduledItem.course.programName;
+
+    if(courseOwnerProgram !== selectedGroup.program) {
+        Swal.fire('Action Not Allowed', `This is a common course from '${courseOwnerProgram}'. Please go to that program's schedule to manage it.`, 'info');
+        return;
+    }
+
+    const scheduleKey = `${courseOwnerProgram}_${scheduledItem.course.semester}`;
+    if (DB.schedule[scheduleKey]?.[slotKey]) {
+        delete DB.schedule[scheduleKey][slotKey];
+    }
+
+    saveState();
+}
+
+function handleClearSchedule() {
+    if (!selectedGroup.program || !selectedGroup.semester) {
+        Swal.fire('No selection', 'Please select a program and semester to clear.', 'info');
+        return;
+    }
+    Swal.fire({
+        title: `Clear schedule for ${selectedGroup.program} (Sem ${selectedGroup.semester})?`,
+        text: "This will remove all scheduled items for this specific group only. Common courses from parent programs will remain. This cannot be undone.",
+        icon: 'warning',
+        showCancelButton: true,
+        confirmButtonColor: '#d33',
+        cancelButtonColor: '#3085d6',
+        confirmButtonText: 'Yes, clear it!'
+    }).then((result) => {
+        if (result.isConfirmed) {
+            const scheduleKey = `${selectedGroup.program}_${selectedGroup.semester}`;
+            if (DB.schedule[scheduleKey]) {
+                delete DB.schedule[scheduleKey];
+            }
+            saveState();
+            Swal.fire('Cleared!', 'The schedule has been cleared.', 'success');
+        }
+    });
+}
+
+// --- PERFORMANCE & CLASH DETECTION ---
+function buildFacultyScheduleMap() {
+    facultyScheduleMap = {};
+    for (const progKey in DB.schedule) {
+        const [programName, semester] = progKey.split('_');
+        for (const slotKey in DB.schedule[progKey]) {
+            const slotData = DB.schedule[progKey][slotKey];
+            const facultyName = slotData.facultyName;
+            if (facultyName) {
+                if (!facultyScheduleMap[facultyName]) {
+                    facultyScheduleMap[facultyName] = {};
+                }
+                facultyScheduleMap[facultyName][slotKey] = { ...slotData, programName, semester };
+            }
+        }
+    }
+}
+
+function checkForFacultyClash(facultyName, day, period) {
+    if (facultyName === "Unassigned") return null;
+
+    const slotKey = `${day}_${period}`;
+    const facultySlots = facultyScheduleMap[facultyName];
+    if (facultySlots && facultySlots[slotKey]) {
+        return facultySlots[slotKey];
+    }
+
+    const teachesFixedBlockCourse = DB.courses.some(c =>
+        c.facultyName === facultyName &&
+        FIXED_BLOCKS.some(fb => fb.label.toLowerCase() === c.courseName.toLowerCase())
+    );
+    if (teachesFixedBlockCourse) {
+        const fixedBlock = FIXED_BLOCKS.find(b => b.day === day && b.periods.includes(period));
+        if (fixedBlock) {
+            return { facultyName: facultyName, course: { courseName: fixedBlock.label }, programName: 'University', semester: 'All' };
+        }
+    }
+
+    return null;
+}
+
+function checkFacultyWorkload(facultyName) {
+    if (facultyName === "Unassigned") return;
+
+    const facultyMember = DB.faculty.find(f => f.facultyName === facultyName);
+    const workloadLimit = facultyMember ? facultyMember.workloadLimit : DB.workloadLimit;
+
+    const totalPeriods = facultyScheduleMap[facultyName] ? Object.keys(facultyScheduleMap[facultyName]).length : 0;
+
+    if (totalPeriods > workloadLimit) {
+         Swal.fire({ icon: 'warning', title: 'Faculty Workload Warning', text: `${facultyName} is now scheduled for ${totalPeriods} periods, over their recommended limit of ${workloadLimit}.` });
+    }
+}
+
+function handleGridHover(e) {
+    const slot = e.target.closest('.time-slot');
+    if (!slot || slot.classList.contains('lunch') || slot.classList.contains('fixed-block') || !selectedCourse) {
+        dom.hoverTooltip.classList.add('hidden');
+        return;
+    }
+    const { day, period } = slot.dataset;
+    const clash = checkForFacultyClash(selectedCourse.facultyName, day, parseInt(period));
+    if (clash) {
+        dom.hoverTooltip.innerHTML = `Clash: ${clash.facultyName} teaching ${clash.course.courseName}`;
+        dom.hoverTooltip.className = 'absolute px-3 py-1 text-white text-sm rounded-lg shadow-lg z-50 bg-red-500';
+    } else {
+        dom.hoverTooltip.textContent = 'Available';
+        dom.hoverTooltip.className = 'absolute px-3 py-1 text-white text-sm rounded-lg shadow-lg z-50 bg-green-500';
+    }
+    dom.hoverTooltip.classList.remove('hidden');
+}
+function handleGridMouseOut() { dom.hoverTooltip.classList.add('hidden'); }
+function handleGridMouseMove(e) {
+    if (!dom.hoverTooltip.classList.contains('hidden')) {
+        dom.hoverTooltip.style.left = `${e.pageX + 15}px`;
+        dom.hoverTooltip.style.top = `${e.pageY + 15}px`;
+    }
+}
+
+function handleImport() {
+    const fileInput = document.getElementById('excel-file-input');
+    const file = fileInput.files[0];
+    if (!file) { Swal.fire('No File Selected', 'Please select an Excel file.', 'error'); return; }
+
+    previewAndValidateImport(file);
+}
+
+function previewAndValidateImport(file) {
+    dom.loader.classList.remove('hidden');
+    const reader = new FileReader();
+    reader.onload = (e) => {
+        try {
+            const workbook = XLSX.read(new Uint8Array(e.target.result), { type: 'array' });
+            const programsData = XLSX.utils.sheet_to_json(workbook.Sheets['Programs'] || []);
+            const coursesData = XLSX.utils.sheet_to_json(workbook.Sheets['Courses'] || []);
+            const facultyData = XLSX.utils.sheet_to_json(workbook.Sheets['Faculty'] || []);
+            // UPDATED: Read schedule data
+            const scheduleData = XLSX.utils.sheet_to_json(workbook.Sheets['Schedule'] || []);
+
+            const errors = [];
+            const warnings = [];
+
+            const programNames = new Set(programsData.map(p => p.programName?.trim()));
+            const facultyNames = new Set(facultyData.map(f => f.facultyName?.trim()));
+
+            coursesData.forEach((course, index) => {
+                if (!programNames.has(course.programName?.trim())) {
+                    errors.push(`Courses Sheet, Row ${index + 2}: Program "${course.programName}" does not exist in the Programs sheet.`);
+                }
+                if (course.facultyName?.trim() !== 'Unassigned' && !facultyNames.has(course.facultyName?.trim())) {
+                    errors.push(`Courses Sheet, Row ${index + 2}: Faculty "${course.facultyName}" does not exist in the Faculty sheet.`);
+                }
+                if (!course.periodsPerWeek || isNaN(parseInt(course.periodsPerWeek)) || parseInt(course.periodsPerWeek) <= 0) {
+                    warnings.push(`Courses Sheet, Row ${index + 2}: "periodsPerWeek" for "${course.courseName}" is invalid. Defaulting to 4.`);
+                }
+            });
+
+            facultyData.forEach((faculty, index) => {
+                if (faculty.workloadLimit && isNaN(parseInt(faculty.workloadLimit))) {
+                    warnings.push(`Faculty Sheet, Row ${index + 2}: Workload limit for "${faculty.facultyName}" is not a number. Using default.`);
+                }
+            });
+
+            // UPDATED: Add validation for schedule data
+            if (scheduleData.length > 0) {
+                warnings.push(`Found ${scheduleData.length} schedule entries. Importing this will overwrite any existing schedule in this workspace.`);
+                scheduleData.forEach((entry, index) => {
+                    if (!programNames.has(entry.programName?.trim())) {
+                        errors.push(`Schedule Sheet, Row ${index + 2}: Program "${entry.programName}" does not exist in the Programs sheet.`);
+                    }
+                    if (entry.facultyName?.trim() !== 'Unassigned' && !facultyNames.has(entry.facultyName?.trim())) {
+                        errors.push(`Schedule Sheet, Row ${index + 2}: Faculty "${entry.facultyName}" does not exist in the Faculty sheet.`);
+                    }
+                    const courseExists = coursesData.some(c =>
+                        c.programName === entry.programName && c.semester == entry.semester &&
+                        c.courseName === entry.courseName && c.facultyName === entry.facultyName
+                    );
+                    if (!courseExists) {
+                        errors.push(`Schedule Sheet, Row ${index + 2}: Course "${entry.courseName}" for Program "${entry.programName}" (Sem ${entry.semester}) taught by "${entry.facultyName}" does not exist in the Courses sheet.`);
+                    }
+                });
+            }
+
+            let html = `<div class="text-left">
+                                     <p class="text-lg font-semibold mb-4">Found: ${programsData.length} Programs, ${facultyData.length} Faculty, ${coursesData.length} Courses, and ${scheduleData.length} Schedule Entries.</p>`;
+
+            if (errors.length > 0) {
+                html += `<h4 class="font-bold text-red-400 mt-4">Errors (must be fixed before import):</h4>
+                                     <ul class="list-disc list-inside text-sm text-red-400">${errors.map(e => `<li>${e}</li>`).join('')}</ul>`;
+            }
+            if (warnings.length > 0) {
+                html += `<h4 class="font-bold text-yellow-400 mt-4">Warnings:</h4>
+                                     <ul class="list-disc list-inside text-sm text-yellow-400">${warnings.map(w => `<li>${w}</li>`).join('')}</ul>`;
+            }
+            if (errors.length === 0 && warnings.length === 0) {
+                html += `<p class="text-green-400 mt-4">No issues found. Ready to import.</p>`;
+            }
+            html += `</div>`;
+
+            Swal.fire({
+                title: 'Import Preview',
+                html: html,
+                showCancelButton: true,
+                confirmButtonText: 'Proceed with Import',
+                cancelButtonText: 'Cancel',
+                confirmButtonColor: '#22c55e',
+                showLoaderOnConfirm: true,
+                preConfirm: () => {
+                    if (errors.length > 0) {
+                        Swal.showValidationMessage('Please fix the errors in your Excel file before importing.');
+                        return false;
+                    }
+                    return { programsData, coursesData, facultyData, scheduleData };
+                },
+                allowOutsideClick: () => !Swal.isLoading()
+            }).then((result) => {
+                if (result.isConfirmed) {
+                    performImport(result.value);
+                }
+            });
+
+        } catch (error) {
+            Swal.fire('Import Failed', `An error occurred while reading the file: ${error.message}`, 'error');
+        } finally {
+            dom.loader.classList.add('hidden');
+            document.getElementById('excel-file-input').value = '';
+        }
+    };
+    reader.readAsArrayBuffer(file);
+}
+
+function performImport(data) {
+    // UPDATED: Destructure scheduleData
+    const { programsData, coursesData, facultyData, scheduleData } = data;
+    const oldLimit = DB.workloadLimit || 20;
+    const newDB = { departments: [], programs: [], faculty: [], courses: [], schedule: {}, workloadLimit: oldLimit };
+
+    newDB.faculty = facultyData.map(row => ({
+        facultyName: String(row.facultyName || 'Unnamed Faculty').trim(),
+        departmentName: String(row.departmentName || 'No Department').trim(),
+        workloadLimit: parseInt(row.workloadLimit) || oldLimit
+    })).filter(f => f.facultyName && f.facultyName !== 'Unnamed Faculty');
+
+    newDB.programs = programsData.map(row => ({
+        programName: String(row.programName || '').trim(),
+        departmentName: String(row.departmentName || 'No Department').trim(),
+        semesters: parseInt(row.semesters) || 6,
+        parentPrograms: row.parentPrograms ? String(row.parentPrograms).split(',').map(p => p.trim()) : []
+    })).filter(p => p.programName);
+
+    newDB.courses = coursesData.map(row => ({
+        programName: String(row.programName || '').trim(),
+        semester: parseInt(row.semester) || 1,
+        courseName: String(row.courseName || '').trim(),
+        courseType: String(row.courseType || 'Theory').trim(),
+        periodsPerWeek: parseInt(row.periodsPerWeek) || 4,
+        facultyName: String(row.facultyName || 'Unassigned').trim()
+    })).filter(c => c.programName && c.courseName);
+
+    // UPDATED: Reconstruct the schedule
+    if (scheduleData && scheduleData.length > 0) {
+        scheduleData.forEach(entry => {
+            const correspondingCourse = newDB.courses.find(c =>
+                c.programName === entry.programName &&
+                c.semester == entry.semester &&
+                c.courseName === entry.courseName &&
+                c.facultyName === entry.facultyName &&
+                c.courseType === entry.courseType
+            );
+
+            if (correspondingCourse) {
+                const scheduleKey = `${entry.programName}_${entry.semester}`;
+                if (!newDB.schedule[scheduleKey]) {
+                    newDB.schedule[scheduleKey] = {};
+                }
+                const slotKey = `${entry.day}_${entry.period}`;
+                newDB.schedule[scheduleKey][slotKey] = {
+                    course: correspondingCourse,
+                    facultyName: entry.facultyName
+                };
+            }
+        });
+    }
+
+    DB = newDB;
+    saveState();
+
+    Swal.fire({
+        icon: 'success', title: 'Import Successful!', html: `Your data and schedule have been loaded.`
+    }).then(() => {
+        selectedGroup = { program: null, semester: null, department: null };
+        selectedFaculty = { name: null };
+        renderAll();
+        showView('group');
+    });
+}
+
+function exportCurrentDataAsExcel() {
+    const wb = XLSX.utils.book_new();
+
+    const programsSheet = XLSX.utils.json_to_sheet(DB.programs.map(p => ({
+        programName: p.programName,
+        departmentName: p.departmentName,
+        semesters: p.semesters,
+        parentPrograms: (p.parentPrograms || []).join(',')
+    })));
+    XLSX.utils.book_append_sheet(wb, programsSheet, "Programs");
+
+    const coursesSheet = XLSX.utils.json_to_sheet(DB.courses);
+    XLSX.utils.book_append_sheet(wb, coursesSheet, "Courses");
+
+    const facultySheet = XLSX.utils.json_to_sheet(DB.faculty);
+    XLSX.utils.book_append_sheet(wb, facultySheet, "Faculty");
+
+    // UPDATED: Add the schedule sheet to the export
+    const scheduleData = [];
+    for (const progSemKey in DB.schedule) {
+        const [programName, semester] = progSemKey.split('_');
+        for (const slotKey in DB.schedule[progSemKey]) {
+            const [day, period] = slotKey.split('_');
+            const slotData = DB.schedule[progSemKey][slotKey];
+            if (slotData && slotData.course) {
+                scheduleData.push({
+                    programName: programName,
+                    semester: parseInt(semester),
+                    day: day,
+                    period: parseInt(period),
+                    courseName: slotData.course.courseName,
+                    facultyName: slotData.facultyName,
+                    courseType: slotData.course.courseType
+                });
+            }
+        }
+    }
+    if (scheduleData.length > 0) {
+        const scheduleSheet = XLSX.utils.json_to_sheet(scheduleData);
+        XLSX.utils.book_append_sheet(wb, scheduleSheet, "Schedule");
+    }
+
+    XLSX.writeFile(wb, "Timetable_Workspace_Backup.xlsx");
+}
+
+function populateSelect(selectElement, options, isObject = false, selectedValue = null) {
+    const currentVal = selectedValue || selectElement.value;
+    selectElement.innerHTML = '';
+
+    options.forEach(option => {
+        const opt = document.createElement('option');
+        if (isObject) {
+            opt.value = option.value;
+            opt.textContent = option.text;
+        } else {
+            opt.value = option;
+            opt.textContent = option;
+        }
+        selectElement.appendChild(opt);
+    });
+
+    if (options.map(o => isObject ? o.value : o).includes(currentVal)) {
+        selectElement.value = currentVal;
+    } else if (options.length > 0) {
+         selectElement.value = isObject ? options[0].value : options[0];
+    }
+}
+
+function findAllChildPrograms(parentProgramName, allPrograms = DB.programs) {
+    const children = allPrograms
+        .filter(p => p.parentPrograms && p.parentPrograms.includes(parentProgramName))
+        .map(p => p.programName);
+
+    return children.reduce((acc, child) => [
+        ...acc,
+        child,
+        ...findAllChildPrograms(child, allPrograms)
+    ], []);
+}
+
+function printTimetable(view) {
+    let gridToPrint, title;
+    if (view === 'group') {
+        if (!selectedGroup.program || !selectedGroup.semester) { Swal.fire('Cannot Print', 'Please select a program and semester first.', 'info'); return; }
+        gridToPrint = dom.timetableGrid.cloneNode(true);
+        title = `Timetable for ${selectedGroup.program} - Semester ${selectedGroup.semester}`;
+    } else if (view === 'faculty') {
+         if (!selectedFaculty.name) { Swal.fire('Cannot Print', 'Please select a faculty member first.', 'info'); return; }
+        gridToPrint = dom.facultyTimetableGrid.cloneNode(true);
+        title = `Schedule for ${selectedFaculty.name}`;
+    }
+
+    gridToPrint.querySelectorAll('.delete-btn').forEach(btn => btn.remove());
+    const printWindow = window.open('', '', 'height=800,width=1200');
+    printWindow.document.write('<html><head><title>Print Timetable</title>');
+    printWindow.document.write('<style>body { font-family: sans-serif; padding: 1rem; } .timetable-grid { display: grid; grid-template-columns: 80px repeat(8, 1fr); gap: 1px; border: 1px solid #ccc; } .grid-header, .time-slot, .scheduled-item { text-align: center; padding: 4px; border: 1px solid #ccc; font-size: 12px; } .scheduled-item { color: black !important; background-color: #f0f0f0 !important; height: 100%; } .course-name { font-weight: bold; } </style>');
+    printWindow.document.write('</head><body>');
+    printWindow.document.write(`<h1 style="text-align:center; font-size: 1.2rem; font-weight: 600; margin-bottom: 1rem;">${title}</h1>`);
+    printWindow.document.write(gridToPrint.outerHTML);
+    printWindow.document.write('</body' + '></html' + '>');
+    printWindow.document.close();
+    printWindow.focus();
+    setTimeout(() => { printWindow.print(); }, 500);
+}
+
+function exportToExcel(view) {
+    assignAllCourseColors();
+    let data, filename, semester, programName;
+    if (view === 'group') {
+        if (!selectedGroup.program || !selectedGroup.semester) { Swal.fire('Cannot Export', 'Please select a program and semester first.', 'info'); return; }
+        programName = selectedGroup.program;
+        semester = selectedGroup.semester;
+        filename = `Timetable_${programName}_Sem_${semester}.xlsx`;
+        data = getEffectiveScheduleForGroup(programName, semester);
+    } else if (view === 'faculty') {
+        if (!selectedFaculty.name) { Swal.fire('Cannot Export', 'Please select a faculty member first.', 'info'); return; }
+        programName = null;
+        semester = null;
+        const facultyName = selectedFaculty.name;
+        filename = `Schedule_${facultyName.replace(/\s/g, '_')}.xlsx`;
+        data = facultyScheduleMap[facultyName] || {};
+    }
+
+    const ws = createTimetableSheet(view, data, programName, semester);
+    const wb = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(wb, ws, 'Timetable');
+    XLSX.writeFile(wb, filename);
+}
+
+function createTimetableSheet(view, data, programName, semester) {
+    const ws = {};
+    const boldCentered = { font: { bold: true }, alignment: { horizontal: "center", vertical: "center", wrapText: true } };
+    const centered = { alignment: { horizontal: "center", vertical: "center", wrapText: true } };
+
+    ws[XLSX.utils.encode_cell({c:0, r:0})] = { v: 'Day/Time', s: boldCentered };
+    periods.forEach((p, i) => {
+        ws[XLSX.utils.encode_cell({c:i+1, r:0})] = { v: `${p.time}\n(Period ${p.number})`, s: boldCentered };
+    });
+
+    const lunchPeriod = LUNCH_PERIODS[semester] || LUNCH_PERIODS.default;
+    const accentColor = ACCENT_COLOR_HEX;
+
+    days.forEach((day, r_offset) => {
+        const r = r_offset + 1;
+        ws[XLSX.utils.encode_cell({c:0, r:r})] = { v: day, s: boldCentered };
+
+        periods.forEach((period, c_offset) => {
+            const c = c_offset + 1;
+            const cellRef = XLSX.utils.encode_cell({c, r});
+            let cell = { v: '', s: centered };
+
+            if (semester && period.number === lunchPeriod) {
+                cell.v = 'LUNCH';
+                cell.s = { ...centered, fill: { fgColor: { rgb: accentColor } }, font: { color: { rgb: "FFFFFF" }, bold: true } };
+            } else {
+                const slotKey = `${day}_${period.number}`;
+                const scheduledItem = data[slotKey];
+                if (scheduledItem) {
+                     if (view === 'group') {
+                        cell.v = `${scheduledItem.course.courseName}\n(${scheduledItem.facultyName})`;
+                    } else if (view === 'faculty') {
+                        cell.v = `${scheduledItem.course.courseName}\n(${scheduledItem.programName} - Sem ${scheduledItem.semester})`;
+                    }
+                    const courseId = getCourseUniqueId(scheduledItem.course);
+                    const color = (courseColors[courseId] || '#334155').substring(1);
+                    cell.s = { ...centered, fill: { fgColor: { rgb: color } }, font: { color: { rgb: "FFFFFF" } } };
+                }
+            }
+            ws[cellRef] = cell;
+        });
+    });
+
+    let currentRow = days.length + 3;
+
+    if (view === 'group') {
+        const summaryHeader = ['COURSE NAME', 'COURSE CODE', 'TEACHING FACULTY', 'DESIGNATION', 'CREDITS', 'SESSIONS'];
+        summaryHeader.forEach((h, i) => {
+            ws[XLSX.utils.encode_cell({c:i, r:currentRow})] = { v: h, s: boldCentered };
+        });
+        currentRow++;
+
+        const courseSessionCount = {};
+        const scheduledCourses = {};
+        Object.values(data).forEach(slot => {
+            if (slot.course) {
+                const courseId = getCourseUniqueId(slot.course);
+                courseSessionCount[courseId] = (courseSessionCount[courseId] || 0) + 1;
+                if (!scheduledCourses[courseId]) {
+                    scheduledCourses[courseId] = slot.course;
+                }
+            }
+        });
+
+        Object.values(scheduledCourses).sort((a,b) => a.courseName.localeCompare(b.courseName)).forEach(course => {
+            const courseId = getCourseUniqueId(course);
+            const color = (courseColors[courseId] || '#334155').substring(1);
+            const courseNameCell = { v: course.courseName, s: { ...centered, fill: { fgColor: { rgb: color } }, font: { color: { rgb: "FFFFFF" } } } };
+            const courseCodeCell = { v: '', s: centered };
+            const facultyNameCell = { v: course.facultyName, s: centered };
+            const designationCell = { v: 'N/A', s: centered };
+            const creditsCell = { v: 'N/A', s: centered };
+            const sessionsCell = { v: courseSessionCount[courseId] || 0, s: centered };
+
+            ws[XLSX.utils.encode_cell({c:0, r:currentRow})] = courseNameCell;
+            ws[XLSX.utils.encode_cell({c:1, r:currentRow})] = courseCodeCell;
+            ws[XLSX.utils.encode_cell({c:2, r:currentRow})] = facultyNameCell;
+            ws[XLSX.utils.encode_cell({c:3, r:currentRow})] = designationCell;
+            ws[XLSX.utils.encode_cell({c:4, r:currentRow})] = creditsCell;
+            ws[XLSX.utils.encode_cell({c:5, r:currentRow})] = sessionsCell;
+            currentRow++;
+        });
+    }
+
+    const range = { s: { c: 0, r: 0 }, e: { c: periods.length, r: currentRow } };
+    ws['!ref'] = XLSX.utils.encode_range(range);
+    ws['!cols'] = [{ wch: 25 }, { wch: 15 }, { wch: 25 }, { wch: 15 }, { wch: 15 }, { wch: 15 }, ...periods.map(() => ({ wch: 25 }))];
+    ws['!rows'] = [{ hpx: 40 }, ...days.map(() => ({ hpx: 50 }))];
+
+    return ws;
+}
+
+function assignAllCourseColors() {
+    DB.courses.forEach(course => {
+        const courseId = getCourseUniqueId(course);
+        if (!courseColors[courseId]) {
+            courseColors[courseId] = colorPalette[Object.keys(courseColors).length % colorPalette.length];
+        }
+    });
+}
+
+function exportTimetableWorkbook() {
+    dom.loader.classList.remove('hidden');
+    assignAllCourseColors();
+    Swal.fire({
+        title: 'Generating Timetable Workbook...',
+        text: 'This may take a moment for large datasets.',
+        allowOutsideClick: false,
+        didOpen: () => { Swal.showLoading(); }
+    });
+
+    setTimeout(() => {
+        const wb = XLSX.utils.book_new();
+
+        const scheduledKeys = Object.keys(DB.schedule).sort();
+        scheduledKeys.forEach(progSemKey => {
+            if (!DB.schedule[progSemKey] || Object.keys(DB.schedule[progSemKey]).length === 0) return;
+            const [programName, semester] = progSemKey.split('_');
+            const data = getEffectiveScheduleForGroup(programName, semester);
+            if (Object.keys(data).length > 0) {
+                const ws = createTimetableSheet('group', data, programName, semester);
+                const sheetName = `TT-${programName}-Sem${semester}`.substring(0, 31);
+                XLSX.utils.book_append_sheet(wb, ws, sheetName);
+            }
+        });
+
+        const programsData = XLSX.utils.json_to_sheet(DB.programs);
+        XLSX.utils.book_append_sheet(wb, programsData, "Programs");
+        const coursesData = XLSX.utils.json_to_sheet(DB.courses);
+        XLSX.utils.book_append_sheet(wb, coursesData, "Courses");
+        const facultyData = XLSX.utils.json_to_sheet(DB.faculty);
+        XLSX.utils.book_append_sheet(wb, facultyData, "Faculty");
+
+        XLSX.writeFile(wb, "University_Timetable_Workbook.xlsx");
+        dom.loader.classList.add('hidden');
+        Swal.close();
+    }, 50);
+}
+
+function exportFacultyWorkbook() {
+    dom.loader.classList.remove('hidden');
+    assignAllCourseColors();
+    Swal.fire({
+        title: 'Generating Faculty Workbook...',
+        text: 'This may take a moment for large datasets.',
+        allowOutsideClick: false,
+        didOpen: () => { Swal.showLoading(); }
+    });
+
+    setTimeout(() => {
+        const wb = XLSX.utils.book_new();
+
+        DB.faculty.forEach(faculty => {
+            const facultyName = faculty.facultyName;
+            const facultySchedule = facultyScheduleMap[facultyName] || {};
+
+            if (Object.keys(facultySchedule).length > 0) {
+                const ws = createTimetableSheet('faculty', facultySchedule, null, null);
+                const sheetName = `Faculty-${facultyName}`.substring(0, 31);
+                XLSX.utils.book_append_sheet(wb, ws, sheetName);
+            }
+        });
+
+        const programsData = XLSX.utils.json_to_sheet(DB.programs);
+        XLSX.utils.book_append_sheet(wb, programsData, "Programs");
+        const coursesData = XLSX.utils.json_to_sheet(DB.courses);
+        XLSX.utils.book_append_sheet(wb, coursesData, "Courses");
+        const facultyData = XLSX.utils.json_to_sheet(DB.faculty);
+        XLSX.utils.book_append_sheet(wb, facultyData, "Faculty");
+
+        XLSX.writeFile(wb, "University_Faculty_Workbook.xlsx");
+        dom.loader.classList.add('hidden');
+        Swal.close();
+    }, 50);
+}
+
+function handleDragStart(e) {
+    if (e.target.classList.contains('course-card')) {
+        e.dataTransfer.setData('text/plain', e.target.dataset.courseId);
+        e.target.classList.add('dragging');
+    }
+}
+function handleDragOver(e) {
+    e.preventDefault();
+    const slot = e.target.closest('.time-slot');
+    if (slot && !slot.classList.contains('lunch') && !slot.classList.contains('fixed-block')) {
+        slot.classList.add('drag-over');
+    }
+}
+function handleDragLeave(e) {
+    const slot = e.target.closest('.time-slot');
+    if (slot) slot.classList.remove('drag-over');
+}
+function handleDrop(e) {
+    e.preventDefault();
+    const slot = e.target.closest('.time-slot');
+    if (slot) {
+        slot.classList.remove('drag-over');
+        const courseId = e.dataTransfer.getData('text/plain');
+        const courseToSchedule = DB.courses.find(c => getCourseUniqueId(c) === courseId);
+        if (courseToSchedule) {
+            const { day, period } = slot.dataset;
+            scheduleCourseAt(day, parseInt(period), courseToSchedule);
+        }
+    }
+    document.querySelector('.course-card.dragging')?.classList.remove('dragging');
+}
+
+// --- DATA HEALTH CHECK ---
+function levenshteinDistance(s, t) {
+    if (!s.length) return t.length;
+    if (!t.length) return s.length;
+    const arr = [];
+    for (let i = 0; i <= t.length; i++) {
+        arr[i] = [i];
+        for (let j = 1; j <= s.length; j++) {
+            arr[i][j] = i === 0 ? j : Math.min(
+                arr[i - 1][j] + 1,
+                arr[i][j - 1] + 1,
+                arr[i - 1][j - 1] + (s[j - 1] === t[i - 1] ? 0 : 1)
+            );
+        }
+    }
+    return arr[t.length][s.length];
+}
+
+function findSimilarNames(names, threshold = 2) {
+    const similarGroups = [];
+    const checked = new Set();
+    for (let i = 0; i < names.length; i++) {
+        if (checked.has(names[i])) continue;
+        const currentGroup = [names[i]];
+        for (let j = i + 1; j < names.length; j++) {
+            if (checked.has(names[j])) continue;
+            if (levenshteinDistance(names[i], names[j]) <= threshold) {
+                currentGroup.push(names[j]);
+                checked.add(names[j]);
+            }
+        }
+        if (currentGroup.length > 1) {
+            similarGroups.push(currentGroup);
+        }
+        checked.add(names[i]);
+    }
+    return similarGroups;
+}
+
+function runHealthCheck() {
+    const results = {
+        orphanedCourses: [],
+        unassignedCourses: [],
+        idleFaculty: [],
+        overloadedFaculty: [],
+        highPeriodsCourses: [],
+        similarFaculty: [],
+        similarPrograms: [],
+    };
+
+    const validProgramNames = new Set(DB.programs.map(p => p.programName));
+    const validFacultyNames = new Set(DB.faculty.map(f => f.facultyName));
+
+    DB.courses.forEach(course => {
+        if (!validProgramNames.has(course.programName)) {
+            results.orphanedCourses.push(`'${course.courseName}' is assigned to a non-existent program: '${course.programName}'.`);
+        }
+        if (course.facultyName === 'Unassigned') {
+            results.unassignedCourses.push(`'${course.courseName}' (for ${course.programName} Sem ${course.semester}) is unassigned.`);
+        } else if (!validFacultyNames.has(course.facultyName)) {
+            results.orphanedCourses.push(`'${course.courseName}' is assigned to a non-existent faculty member: '${course.facultyName}'.`);
+        }
+        if (course.periodsPerWeek > 10) {
+            results.highPeriodsCourses.push(`'${course.courseName}' has a high period count: ${course.periodsPerWeek} per week.`);
+        }
+    });
+
+    const facultyWorkloads = {};
+    DB.faculty.forEach(f => facultyWorkloads[f.facultyName] = 0);
+    Object.values(DB.schedule).forEach(progSched => {
+        Object.values(progSched).forEach(slot => {
+            if (facultyWorkloads.hasOwnProperty(slot.facultyName)) {
+                facultyWorkloads[slot.facultyName]++;
+            }
+        });
+    });
+
+    DB.faculty.forEach(faculty => {
+        const workload = facultyWorkloads[faculty.facultyName];
+        if (workload === 0) {
+            results.idleFaculty.push(`'${faculty.facultyName}' is not scheduled for any courses.`);
+        }
+        if (workload > 30) {
+            results.overloadedFaculty.push(`'${faculty.facultyName}' has a very high workload of ${workload} periods.`);
+        }
+    });
+
+    results.similarFaculty = findSimilarNames(Array.from(validFacultyNames));
+    results.similarPrograms = findSimilarNames(Array.from(validProgramNames));
+
+    displayHealthCheckResults(results);
+}
+
+function displayHealthCheckResults(results) {
+    let html = '';
+    const issueCounts = Object.values(results).reduce((acc, arr) => acc + arr.length, 0);
+
+    if (issueCounts === 0) {
+        Swal.fire('All Good!', 'No issues found in your data. Everything looks great.', 'success');
+        return;
+    }
+
+    const createList = (items) => items.length > 0 ? `<ul class="health-check-list">${items.map(i => `<li>${i}</li>`).join('')}</ul>` : '<p class="text-sm text-gray-400 text-left pl-4">None.</p>';
+
+    const createGroupList = (groups) => {
+        if (groups.length === 0) return '<p class="text-sm text-gray-400 text-left pl-4">None.</p>';
+        return `<ul class="health-check-list">${groups.map(g => `<li>Potential typo group: <b>${g.join(', ')}</b></li>`).join('')}</ul>`;
+    };
+
+    html += '<div class="text-left space-y-4">';
+    if (results.orphanedCourses.length > 0) {
+        html += `<div><h4 class="font-bold text-red-400">Errors (Orphaned Data)</h4>${createList(results.orphanedCourses)}</div>`;
+    }
+    if (results.unassignedCourses.length > 0 || results.idleFaculty.length > 0 || results.overloadedFaculty.length > 0 || results.highPeriodsCourses.length > 0) {
+        html += `<div><h4 class="font-bold text-yellow-400">Warnings</h4>`;
+        if (results.unassignedCourses.length > 0) html += `<h5>Unassigned Courses:</h5>${createList(results.unassignedCourses)}`;
+        if (results.idleFaculty.length > 0) html += `<h5 class="mt-2">Faculty with No Schedule:</h5>${createList(results.idleFaculty)}`;
+        if (results.overloadedFaculty.length > 0) html += `<h5 class="mt-2">Faculty with High Workload (>30):</h5>${createList(results.overloadedFaculty)}`;
+        if (results.highPeriodsCourses.length > 0) html += `<h5 class="mt-2">Courses with High Period Count (>10):</h5>${createList(results.highPeriodsCourses)}`;
+        html += `</div>`;
+    }
+     if (results.similarFaculty.length > 0 || results.similarPrograms.length > 0) {
+        html += `<div><h4 class="font-bold text-cyan-400">Suggestions (Potential Typos)</h4>`;
+        if (results.similarFaculty.length > 0) html += `<h5>Similar Faculty Names:</h5>${createGroupList(results.similarFaculty)}`;
+        if (results.similarPrograms.length > 0) html += `<h5 class="mt-2">Similar Program Names:</h5>${createGroupList(results.similarPrograms)}`;
+        html += `</div>`;
+    }
+
+    html += '</div>';
+
+    Swal.fire({
+        title: 'Data Health Check Results',
+        html: html,
+        width: '800px'
+    });
+}
+
+function downloadSmartTemplate() {
+    const wb = XLSX.utils.book_new();
+
+    const programsData = [{ programName: "B.Tech CSE", departmentName: "Engineering", semesters: 8, parentPrograms: "" }];
+    const facultyData = [{ facultyName: "Dr. Alan Turing", departmentName: "Engineering", workloadLimit: 20 }];
+    const coursesData = [{ programName: "B.Tech CSE", semester: 1, courseName: "Intro to Programming", courseType: "Theory", periodsPerWeek: 4, facultyName: "Dr. Alan Turing" }];
+
+    const wsPrograms = XLSX.utils.json_to_sheet(programsData);
+    const wsFaculty = XLSX.utils.json_to_sheet(facultyData);
+    const wsCourses = XLSX.utils.json_to_sheet(coursesData);
+
+    XLSX.utils.book_append_sheet(wb, wsPrograms, "Programs");
+    XLSX.utils.book_append_sheet(wb, wsFaculty, "Faculty");
+    XLSX.utils.book_append_sheet(wb, wsCourses, "Courses");
+
+    XLSX.writeFile(wb, "Timetable_Template.xlsx");
+}

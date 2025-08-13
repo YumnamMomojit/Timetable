@@ -1,0 +1,404 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>University Timetable Tool</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/sweetalert2@11"></script>
+    <link rel="stylesheet" href="style.css">
+</head>
+<body class="text-gray-200">
+    <div id="loader" class="loader hidden"></div>
+    <div id="hover-tooltip" class="hidden absolute px-3 py-1 text-white text-sm rounded-lg shadow-lg z-50"></div>
+
+    <div id="app" class="max-w-7xl mx-auto p-4 md:p-6">
+        <header class="mb-8 text-center">
+            <h1 class="text-3xl font-bold text-white">Medhavi Skills University Timetable Planning Tool</h1>
+            <p class="text-gray-400 mt-1">Automated clash detection with custom faculty workload warnings.</p>
+             <div id="collab-info" class="mt-4 text-xs text-gray-400">
+                  <p>Workspace ID: <span id="user-id-display" class="font-mono"></span></p>
+                  <div class="mt-4 flex justify-center items-center space-x-4">
+                       <button id="share-btn" class="px-4 py-2 bg-white/10 rounded-lg hover:bg-white/20 transition" title="Share a link to this workspace for collaboration">Share Workspace</button>
+                        <button id="export-timetable-workbook-btn" class="px-4 py-2 bg-emerald-600 text-white rounded-lg hover:bg-emerald-700 transition-colors flex-shrink-0" title="Export all program timetables to an Excel workbook">Export Timetables</button>
+                        <button id="export-faculty-workbook-btn" class="px-4 py-2 bg-blue-600 text-white rounded-lg hover:bg-blue-700 transition-colors flex-shrink-0" title="Export all faculty schedules to an Excel workbook">Export Faculty Schedules</button>
+                  </div>
+             </div>
+        </header>
+
+        <div class="mb-8">
+            <nav class="flex items-center space-x-2" id="view-tabs-container">
+                <div id="view-tabs" class="flex space-x-2">
+                    <button data-view="group" class="tab-button active" title="View and edit timetables by student program and semester">Student Group Schedule</button>
+                    <button data-view="faculty" class="tab-button" title="View schedules for individual faculty members">Faculty Schedule</button>
+                    <button data-view="manage" class="tab-button" title="Manage all underlying data like programs, courses, and faculty">Data & Settings</button>
+                </div>
+                <div class="flex-grow"></div>
+                <div class="relative" id="help-menu-container">
+                    <button id="help-menu-button" class="px-4 py-2 text-sm bg-slate-800 rounded-lg hover:bg-slate-700 transition-colors" title="Help">
+                        Help
+                    </button>
+                    <div id="help-menu-dropdown" class="hidden absolute right-0 mt-2 w-48 bg-slate-800 rounded-lg shadow-lg py-1 z-20 border border-slate-700">
+                        <a href="#" data-view="about" class="block px-4 py-2 text-sm text-gray-300 hover:bg-slate-700 help-menu-item">About this Tool</a>
+                        <a href="#" data-view="manual" class="block px-4 py-2 text-sm text-gray-300 hover:bg-slate-700 help-menu-item">User Manual</a>
+                    </div>
+                </div>
+            </nav>
+        </div>
+
+        <main id="main-content">
+            <div id="manage-view" class="hidden panel p-6">
+                <div class="flex justify-between items-center mb-6">
+                    <h2 class="text-xl font-semibold text-white">Data & Settings</h2>
+                    <div class="flex items-center space-x-2 p-1 bg-slate-900 rounded-lg">
+                        <button id="mode-individual-btn" class="mode-button active px-3 py-1 text-sm rounded-md transition-colors">Individual</button>
+                        <button id="mode-bulk-btn" class="mode-button px-3 py-1 text-sm rounded-md transition-colors">Bulk Edit</button>
+                    </div>
+                </div>
+
+                 <div class="bg-slate-900/50 p-4 rounded-lg border border-[--border-color] mb-8">
+                   <h3 class="text-lg font-medium mb-3 text-white">System Tools</h3>
+                   <p class="text-gray-400 mb-4 text-sm">Import data, export backups, or run a health check to find potential issues in your data.</p>
+                   <div class="flex items-center space-x-4">
+                        <input type="file" id="excel-file-input" accept=".xlsx, .xls" class="block w-full text-sm text-gray-300 file:mr-4 file:py-2 file:px-4 file:rounded-full file:border-0 file:text-sm file:font-semibold file:bg-white/10 file:text-white hover:file:bg-white/20"/>
+                        <button id="import-button" class="px-4 py-2 bg-[--main-color] text-white rounded-lg hover:bg-cyan-700 transition-colors flex-shrink-0" title="Import data from a multi-sheet Excel file. This will overwrite existing data.">Import Data</button>
+                   </div>
+                   <div class="mt-4 flex items-center space-x-4">
+                        <button id="download-template-btn" class="text-sm text-cyan-400 hover:underline" title="Download an Excel template with pre-configured data validation rules">Download Template</button>
+                        <button id="download-current-data-btn" class="text-sm text-amber-400 hover:underline" title="Download all current data as a re-uploadable Excel file">Download All Data as Excel</button>
+                        <button id="health-check-btn" class="px-4 py-2 bg-indigo-600 text-white rounded-lg hover:bg-indigo-700 transition-colors flex items-center gap-2" title="Scan all data for potential issues like orphans, missing assignments, and typos.">
+                            <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2a10 10 0 1 0 10 10c0-4.42-2.87-8.17-6.84-9.5c-.5-.1-.96-.6-.96-1.12V1.2A10 10 0 0 0 12 2z"/><path d="m22 2-4.24 4.24"/><path d="m7.16 14.84 5.66-5.66"/></svg>
+                            Run Data Health Check
+                        </button>
+                   </div>
+                 </div>
+
+                 <div class="bg-slate-900/50 p-4 rounded-lg border border-[--border-color] mb-8">
+                   <h3 class="text-lg font-medium mb-3 text-white">Global Settings</h3>
+                   <div>
+                        <label for="workload-limit-input" class="block text-sm font-medium text-gray-200">Default Faculty Workload Limit (Periods/Week)</label>
+                        <p class="text-xs text-gray-400 mb-1">This is used for new faculty or when not specified per-faculty.</p>
+                        <input type="number" id="workload-limit-input" class="mt-1 block w-full max-w-xs pl-3 pr-3 py-2 text-base rounded-md" title="Set the default weekly period limit for faculty workload warnings">
+                   </div>
+                 </div>
+
+                <div id="individual-edit-view">
+                    <p class="text-gray-300 mb-6">Add, edit, or delete programs, faculty, and courses directly.</p>
+                    <div class="space-y-12">
+                        <div class="mb-12">
+                            <div class="flex justify-between items-center mb-3">
+                                <h3 class="text-lg font-medium text-white">Programs</h3>
+                                <button id="add-program-btn" class="px-3 py-1.5 bg-[--main-color] text-white text-sm rounded-lg hover:bg-cyan-700 transition-colors flex items-center gap-2" title="Add a new academic program">
+                                    <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="5" x2="12" y2="19"></line><line x1="5" y1="12" x2="19" y2="12"></line></svg>
+                                    Add Program
+                                </button>
+                            </div>
+                            <input type="text" id="program-search-input" placeholder="Search programs..." class="w-full mb-3 px-3 py-2 rounded-md">
+                            <div id="program-management-list" class="space-y-2 max-h-96 overflow-y-auto p-1"></div>
+                        </div>
+                        <div class="mb-12">
+                            <div class="flex justify-between items-center mb-3">
+                                <h3 class="text-lg font-medium text-white">Faculty Members</h3>
+                                <button id="add-faculty-btn" class="px-3 py-1.5 bg-[--main-color] text-white text-sm rounded-lg hover:bg-cyan-700 transition-colors flex items-center gap-2" title="Add a new faculty member">
+                                    <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="5" x2="12" y2="19"></line><line x1="5" y1="12" x2="19" y2="12"></line></svg>
+                                    Add Faculty
+                                </button>
+                            </div>
+                            <input type="text" id="faculty-search-input" placeholder="Search faculty..." class="w-full mb-3 px-3 py-2 rounded-md">
+                            <div id="faculty-management-list" class="space-y-2 max-h-96 overflow-y-auto p-1"></div>
+                        </div>
+                        <div>
+                            <div class="flex justify-between items-center mb-3">
+                                <h3 class="text-lg font-medium text-white">Courses</h3>
+                                 <button id="add-course-btn" class="px-3 py-1.5 bg-[--main-color] text-white text-sm rounded-lg hover:bg-cyan-700 transition-colors flex items-center gap-2" title="Add a new course">
+                                    <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="5" x2="12" y2="19"></line><line x1="5" y1="12" x2="19" y2="12"></line></svg>
+                                    Add Course
+                                </button>
+                            </div>
+                            <input type="text" id="course-search-input" placeholder="Search courses..." class="w-full mb-3 px-3 py-2 rounded-md">
+                            <div id="course-management-list" class="space-y-2 max-h-96 overflow-y-auto p-1"></div>
+                        </div>
+                    </div>
+                </div>
+
+                <div id="bulk-edit-view" class="hidden space-y-8">
+                    <!-- Departments Section -->
+                    <div class="p-4 bg-slate-900/50 rounded-lg">
+                        <h3 class="text-lg font-medium text-white mb-2">1. Departments</h3>
+                        <p class="text-sm text-gray-400 mb-2">Enter one department name per line. These will be available in dropdowns below.</p>
+                        <textarea id="bulk-departments-textarea" class="w-full h-24 p-2 rounded-md font-mono text-sm" placeholder="School of Computer Science&#10;School of Engineering"></textarea>
+                    </div>
+
+                    <!-- Programs Section -->
+                    <div class="p-4 bg-slate-900/50 rounded-lg">
+                        <div class="flex justify-between items-center mb-3">
+                            <h3 class="text-lg font-medium text-white">2. Programs</h3>
+                            <button id="bulk-add-program-btn" class="px-3 py-1.5 bg-slate-600 text-white text-sm rounded-lg hover:bg-slate-700 transition-colors">Add Program Row</button>
+                        </div>
+                        <div id="bulk-programs-list" class="space-y-3"></div>
+                    </div>
+
+                    <!-- Faculty Section -->
+                    <div class="p-4 bg-slate-900/50 rounded-lg">
+                        <div class="flex justify-between items-center mb-3">
+                            <h3 class="text-lg font-medium text-white">3. Faculty</h3>
+                            <button id="bulk-add-faculty-btn" class="px-3 py-1.5 bg-slate-600 text-white text-sm rounded-lg hover:bg-slate-700 transition-colors">Add Faculty Row</button>
+                        </div>
+                        <div id="bulk-faculty-list" class="space-y-3"></div>
+                    </div>
+
+                    <!-- Courses Section -->
+                    <div class="p-4 bg-slate-900/50 rounded-lg">
+                        <div class="flex justify-between items-center mb-3">
+                            <h3 class="text-lg font-medium text-white">4. Courses</h3>
+                            <button id="bulk-add-course-btn" class="px-3 py-1.5 bg-slate-600 text-white text-sm rounded-lg hover:bg-slate-700 transition-colors">Add Course Row</button>
+                        </div>
+                        <div id="bulk-courses-list" class="space-y-3"></div>
+                    </div>
+
+                    <div class="text-right mt-8">
+                        <button id="save-bulk-data-btn" class="px-6 py-2 bg-emerald-600 text-white font-semibold rounded-lg hover:bg-emerald-700 transition-colors">Save All Bulk Changes</button>
+                    </div>
+                </div>
+            </div>
+
+            <div id="group-view">
+                <div id="initial-empty-state" class="hidden">
+                    <div class="panel p-8 text-center">
+                        <h2 class="text-2xl font-bold text-white mb-2">Welcome!</h2>
+                        <p class="text-gray-300 mb-6">To begin planning, please import your university's data.</p>
+                        <button id="empty-state-import-btn" class="px-6 py-3 bg-[--main-color] text-white font-semibold rounded-lg hover:bg-cyan-700 transition-colors">
+                            Import Data to Get Started
+                        </button>
+                    </div>
+                </div>
+                <div id="group-view-content" class="grid grid-cols-1 md:grid-cols-4 gap-6">
+                    <div class="md:col-span-1 panel p-4 h-fit">
+                        <h3 class="font-semibold text-lg mb-4 text-white">Controls</h3>
+                        <div class="space-y-4">
+                            <div>
+                                <label for="department-select" class="block text-sm font-medium text-gray-300">Department</label>
+                                <select id="department-select" class="mt-1 block w-full pl-3 pr-10 py-2 text-base focus:outline-none sm:text-sm rounded-md"></select>
+                            </div>
+                            <div>
+                                <label for="program-select" class="block text-sm font-medium text-gray-300">Program</label>
+                                <select id="program-select" class="mt-1 block w-full pl-3 pr-10 py-2 text-base focus:outline-none sm:text-sm rounded-md"></select>
+                                <div id="parent-program-display" class="mt-2 text-xs hidden"></div>
+                            </div>
+                            <div>
+                                <label class="block text-sm font-medium text-gray-300">Semester</label>
+                                <div id="semester-buttons" class="mt-2 flex flex-wrap gap-2"></div>
+                            </div>
+                        </div>
+                        <hr class="my-6 border-white/10">
+                        <h3 class="font-semibold text-lg mb-2 text-white">Courses to Schedule</h3>
+                        <p class="text-sm text-gray-400 mb-4">Drag a course from the list onto a grid slot to schedule it.</p>
+                        <div id="course-list" class="space-y-2 max-h-96 overflow-y-auto p-1"></div>
+                    </div>
+
+                    <div class="md:col-span-3 panel p-4">
+                        <div class="flex justify-between items-center mb-4">
+                            <h3 class="text-lg font-semibold text-white">Timetable Grid</h3>
+                            <div class="flex items-center space-x-2">
+                                <button id="clear-schedule-btn" class="px-3 py-2 bg-red-600 text-white text-sm rounded-lg hover:bg-red-700 transition-colors flex items-center gap-2" title="Clear all scheduled courses for the selected program and semester">
+                                    <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="3 6 5 6 21 6"></polyline><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"></path></svg>
+                                    Clear
+                                </button>
+                                <button id="export-group-excel-btn" class="px-3 py-2 bg-emerald-600 text-white text-sm rounded-lg hover:bg-emerald-700 transition-colors flex items-center gap-2" title="Export the current timetable view to an Excel file">
+                                    <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path><polyline points="14 2 14 8 20 8"></polyline><line x1="16" y1="13" x2="8" y2="13"></line><line x1="16" y1="17" x2="8" y2="17"></line><polyline points="10 9 9 9 8 9"></polyline></svg>
+                                    Export
+                                </button>
+                                <button id="print-btn" class="px-3 py-2 bg-gray-600 text-white text-sm rounded-lg hover:bg-gray-700 transition-colors flex items-center gap-2" title="Print the current timetable view">
+                                    <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 6 2 18 2 18 9"></polyline><path d="M6 18H4a2 2 0 0 1-2-2v-5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v5a2 2 0 0 1-2 2h-2"></path><rect x="6" y="14" width="12" height="8"></rect></svg>
+                                    Print
+                                </button>
+                            </div>
+                        </div>
+                        <div id="timetable-grid" class="timetable-grid"></div>
+                    </div>
+                </div>
+            </div>
+
+            <div id="faculty-view" class="hidden">
+                 <div class="grid grid-cols-1 md:grid-cols-4 gap-6">
+                    <div class="md:col-span-1 panel p-4 h-fit">
+                        <h3 class="font-semibold text-lg mb-4 text-white">Select Faculty</h3>
+                        <div class="space-y-4">
+                             <div>
+                                <label for="faculty-select" class="block text-sm font-medium text-gray-200">Faculty Member</label>
+                                <select id="faculty-select" class="mt-1 block w-full pl-3 pr-10 py-2 text-base focus:outline-none sm:text-sm rounded-md"></select>
+                            </div>
+                        </div>
+                         <div id="faculty-workload" class="mt-6 text-sm"></div>
+                    </div>
+                    <div class="md:col-span-3 panel p-4">
+                         <div class="flex justify-between items-center mb-4">
+                            <h3 class="text-lg font-semibold text-white">Faculty Schedule</h3>
+                            <div class="flex items-center space-x-2">
+                                <button id="export-faculty-excel-btn" class="px-3 py-2 bg-emerald-600 text-white text-sm rounded-lg hover:bg-emerald-700 transition-colors flex items-center gap-2" title="Export the current faculty schedule to an Excel file">
+                                    <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path><polyline points="14 2 14 8 20 8"></polyline><line x1="16" y1="13" x2="8" y2="13"></line><line x1="16" y1="17" x2="8" y2="17"></line><polyline points="10 9 9 9 8 9"></polyline></svg>
+                                    Export
+                                </button>
+                                <button id="print-faculty-btn" class="px-3 py-2 bg-gray-600 text-white text-sm rounded-lg hover:bg-gray-700 transition-colors flex items-center gap-2" title="Print the current faculty schedule">
+                                    <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 6 2 18 2 18 9"></polyline><path d="M6 18H4a2 2 0 0 1-2-2v-5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v5a2 2 0 0 1-2 2h-2"></path><rect x="6" y="14" width="12" height="8"></rect></svg>
+                                    Print
+                                </button>
+                            </div>
+                        </div>
+                        <div id="faculty-timetable-grid" class="timetable-grid"></div>
+                    </div>
+                </div>
+            </div>
+
+            <div id="about-view" class="hidden panel p-6 text-gray-300">
+                <div class="bg-slate-900/50 p-6 rounded-lg border border-[--border-color] mb-8">
+                    <div class="flex flex-col md:flex-row gap-8 items-center">
+                        <div class="flex-shrink-0">
+                            <img src="unnamed.jpg" alt="Developer: Sandhya Sharma" class="w-24 h-24 sm:w-32 sm:h-32 md:w-[170px] md:h-[170px] object-cover rounded-full border-4 border-[--main-color] shadow-lg mx-auto">
+                        </div>
+                        <div class="text-center md:text-left">
+                            <h2 class="text-2xl font-bold text-white mb-2">A Note from the Developer</h2>
+                            <p class="mb-4 text-gray-400">
+                                Hello! I'm Sandhya Sharma, and I'm thrilled you're using this University Timetable Planning Tool. I developed this application to simplify the complex and often stressful process of academic scheduling. My goal was to create an intuitive, collaborative, and powerful tool that helps administrators and planners avoid clashes and manage resources efficiently. I hope it saves you time and makes your work easier.
+                            </p>
+                            <p>Thank you for your support!</p>
+                        </div>
+                    </div>
+                </div>
+
+                <div>
+                    <h3 class="text-2xl font-bold text-white text-center mb-6">Key Features</h3>
+                    <div class="grid md:grid-cols-2 lg:grid-cols-3 gap-6">
+                        <!-- Feature Card 1 -->
+                        <div class="bg-slate-900/50 p-4 rounded-lg border border-[--border-color] flex items-start space-x-4">
+                            <div class="flex-shrink-0 text-cyan-400">
+                                <svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>
+                            </div>
+                            <div>
+                                <h4 class="font-semibold text-white">Real-time Collaboration</h4>
+                                <p class="text-sm text-gray-400">Share your workspace URL to plan timetables together, live.</p>
+                            </div>
+                        </div>
+                        <!-- Feature Card 2 -->
+                        <div class="bg-slate-900/50 p-4 rounded-lg border border-[--border-color] flex items-start space-x-4">
+                            <div class="flex-shrink-0 text-cyan-400">
+                                <svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 8L22 12L18 16"/><path d="M2 12H22"/><path d="M11 3.81V3.81C7.6 4.2 5 7.28 5 11C5 14.72 7.6 17.8 11 18.19V18.19"/><path d="M11 3.81C14.4 4.2 17 7.28 17 11C17 14.72 14.4 17.8 11 18.19"/></svg>
+                            </div>
+                            <div>
+                                <h4 class="font-semibold text-white">Drag & Drop Scheduling</h4>
+                                <p class="text-sm text-gray-400">Easily drag courses from the list and drop them into available time slots.</p>
+                            </div>
+                        </div>
+                        <!-- Feature Card 3 -->
+                        <div class="bg-slate-900/50 p-4 rounded-lg border border-[--border-color] flex items-start space-x-4">
+                            <div class="flex-shrink-0 text-cyan-400">
+                                <svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="m15 9-6 6"/><path d="m9 9 6 6"/></svg>
+                            </div>
+                            <div>
+                                <h4 class="font-semibold text-white">Automatic Clash Detection</h4>
+                                <p class="text-sm text-gray-400">The tool instantly highlights clashes for faculty, ensuring no double-bookings.</p>
+                            </div>
+                        </div>
+                        <!-- Feature Card 4 -->
+                        <div class="bg-slate-900/50 p-4 rounded-lg border border-[--border-color] flex items-start space-x-4">
+                            <div class="flex-shrink-0 text-cyan-400">
+                                <svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14.5 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7.5L14.5 2z"/><polyline points="14 2 14 8 20 8"/><path d="m12 18-3-3 3-3"/><path d="m9 15 8 0"/></svg>
+                            </div>
+                            <div>
+                                <h4 class="font-semibold text-white">Flexible Data Management</h4>
+                                <p class="text-sm text-gray-400">Import from Excel, or use the built-in forms to manage all your data.</p>
+                            </div>
+                        </div>
+                        <!-- Feature Card 5 -->
+                        <div class="bg-slate-900/50 p-4 rounded-lg border border-[--border-color] flex items-start space-x-4">
+                            <div class="flex-shrink-0 text-cyan-400">
+                                <svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2a10 10 0 1 0 10 10c0-4.42-2.87-8.17-6.84-9.5c-.5-.1-.96-.6-.96-1.12V1.2A10 10 0 0 0 12 2z"/><path d="m22 2-4.24 4.24"/><path d="m7.16 14.84 5.66-5.66"/></svg>
+                            </div>
+                            <div>
+                                <h4 class="font-semibold text-white">Data Health Check</h4>
+                                <p class="text-sm text-gray-400">Proactively scan your data for orphans, unassigned items, and potential typos.</p>
+                            </div>
+                        </div>
+                        <!-- Feature Card 6 -->
+                        <div class="bg-slate-900/50 p-4 rounded-lg border border-[--border-color] flex items-start space-x-4">
+                            <div class="flex-shrink-0 text-cyan-400">
+                                <svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="18" height="18" x="3" y="3" rx="2"/><path d="M3 9h18"/><path d="M9 21V9"/></svg>
+                            </div>
+                            <div>
+                                <h4 class="font-semibold text-white">Multiple Views</h4>
+                                <p class="text-sm text-gray-400">View schedules by student group or by individual faculty to get the full picture.</p>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+            </div>
+
+            <div id="manual-view" class="hidden panel p-6 text-gray-300">
+                <div>
+                    <h3 class="text-2xl font-bold text-white text-center mb-6">User Manual</h3>
+                    <div class="space-y-8">
+                        <!-- Step 1 -->
+                        <div class="bg-slate-900/50 p-4 rounded-lg border border-[--border-color] flex items-start space-x-4">
+                            <div class="flex-shrink-0 text-cyan-400 text-2xl font-bold">1</div>
+                            <div>
+                                <h4 class="font-semibold text-white">Setup & Data Import</h4>
+                                <p class="text-sm text-gray-400 mt-1">
+                                    Begin by populating your workspace. Go to the <strong>Data & Settings</strong> tab. The quickest way to start is by downloading the Excel template, filling it with your university's data (Programs, Faculty, Courses), and uploading it using the "Import Data" button. Alternatively, you can add data manually using the "Individual" or "Bulk Edit" modes.
+                                </p>
+                            </div>
+                        </div>
+                        <!-- Step 2 -->
+                        <div class="bg-slate-900/50 p-4 rounded-lg border border-[--border-color] flex items-start space-x-4">
+                            <div class="flex-shrink-0 text-cyan-400 text-2xl font-bold">2</div>
+                            <div>
+                                <h4 class="font-semibold text-white">Scheduling Classes</h4>
+                                <p class="text-sm text-gray-400 mt-1">
+                                    Navigate to the <strong>Student Group Schedule</strong> tab. Use the dropdowns on the left to select a Department, Program, and Semester. Courses for that group will appear below. Simply drag a course from the list and drop it onto an available time slot in the grid.
+                                </p>
+                            </div>
+                        </div>
+                        <!-- Step 3 -->
+                        <div class="bg-slate-900/50 p-4 rounded-lg border border-[--border-color] flex items-start space-x-4">
+                            <div class="flex-shrink-0 text-cyan-400 text-2xl font-bold">3</div>
+                            <div>
+                                <h4 class="font-semibold text-white">Viewing & Verification</h4>
+                                <p class="text-sm text-gray-400 mt-1">
+                                    Switch between views using the top tabs. The <strong>Faculty Schedule</strong> tab is perfect for verifying that no faculty member is overbooked. The tool will automatically show workload warnings and prevent direct time-slot clashes.
+                                </p>
+                            </div>
+                        </div>
+                         <!-- Step 4 -->
+                        <div class="bg-slate-900/50 p-4 rounded-lg border border-[--border-color] flex items-start space-x-4">
+                            <div class="flex-shrink-0 text-cyan-400 text-2xl font-bold">4</div>
+                            <div>
+                                <h4 class="font-semibold text-white">Collaboration & Exporting</h4>
+                                <p class="text-sm text-gray-400 mt-1">
+                                    To work with colleagues, click the "Share Workspace" button and send them the URL. All changes will sync in real-time. Once your timetables are complete, use the "Export" buttons to download formatted Excel files for distribution or printing.
+                                </p>
+                            </div>
+                        </div>
+                    </div>
+                    <div class="mt-12">
+                        <h3 class="text-xl font-semibold text-white text-center mb-4">Pro-Tips</h3>
+                        <ul class="list-disc list-inside space-y-2 text-sm text-gray-400">
+                            <li><strong>Parent Programs:</strong> Use the "Parent Programs" field when creating or editing a program to automatically share common courses between different student groups.</li>
+                             <li><strong>Data Health Check:</strong> Periodically run the "Health Check" tool in Data & Settings to find and fix inconsistencies like unassigned courses or potential typos.</li>
+                             <li><strong>Clear Schedule:</strong> If you need to restart a specific group's timetable, the "Clear" button on the grid view will only remove entries for that group, leaving parent schedules intact.</li>
+                        </ul>
+                    </div>
+                </div>
+            </div>
+
+        </main>
+
+        <footer class="text-center text-sm text-gray-400 mt-8 py-4 border-t border-white/10">
+            &copy; <span id="current-year">2025</span> Sandhya Sharma. All Rights Reserved.
+        </footer>
+
+    </div>
+
+    <script type="module" src="script.js"></script>
+</body>
+</html>
